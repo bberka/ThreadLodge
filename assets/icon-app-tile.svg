@@ -1,9 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <!-- Launcher / app tile icon: white ThreadLodge mark on Lodge brand purple. -->
+  <!-- Launcher / app tile icon: white CPU/thread mark on Lodge brand purple. -->
   <rect width="512" height="512" rx="112" fill="#6254D7"/>
-  <g transform="translate(96 96) scale(2.5)">
-    <path d="M12 36 64 10l52 26-52 26Z" fill="#fff" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
-    <path d="M12 64 64 90l52-26" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M12 90 64 116l52-26" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(80 80) scale(2.75)" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="28" y="28" width="72" height="72" rx="14"/>
+    <path d="M46 12v14M64 12v14M82 12v14"/>
+    <path d="M46 102v14M64 102v14M82 102v14"/>
+    <path d="M12 46h14M12 64h14M12 82h14"/>
+    <path d="M102 46h14M102 64h14M102 82h14"/>
+    <path d="M44 48h26"/>
+    <path d="M44 64h40"/>
+    <path d="M58 80h26"/>
   </g>
 </svg>
