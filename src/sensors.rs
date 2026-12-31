@@ -39,6 +39,10 @@ pub struct SensorSnapshot {
     pub handles: u32,
     pub threads: u32,
     pub processes: u32,
+
+    // Paging / Disk Thrash Counters (PDH — zero WMI)
+    pub pages_per_sec: Option<f32>,
+    pub disk_time_pct: Option<f32>,
 }
 
 #[cfg(windows)]
@@ -352,6 +356,8 @@ mod imp {
         ctr_perf_pct: isize,
         ctr_actual_freq: isize,
         ctr_thermal: isize,
+        ctr_pages_sec: isize,
+        ctr_disk_pct: isize,
     }
 
     impl Drop for SensorMonitor {
@@ -376,15 +382,21 @@ mod imp {
             let mut ctr_perf_pct: isize = 0;
             let mut ctr_actual_freq: isize = 0;
             let mut ctr_thermal: isize = 0;
+            let mut ctr_pages_sec: isize = 0;
+            let mut ctr_disk_pct: isize = 0;
             if unsafe { PdhOpenQueryW(null(), 0, &mut pdh_query) } == ERROR_SUCCESS && pdh_query != 0 {
                 let p_base = wide(r"\Processor Information(_Total)\Processor Frequency");
                 let p_perf = wide(r"\Processor Information(_Total)\% Processor Performance");
                 let p_act = wide(r"\Processor Information(*)\Actual Frequency");
                 let p_tz = wide(r"\Thermal Zone Information(*)\High Precision Temperature");
+                let p_pg = wide(r"\Memory\Pages/sec");
+                let p_dk = wide(r"\PhysicalDisk(_Total)\% Disk Time");
                 let _ = unsafe { PdhAddEnglishCounterW(pdh_query, p_base.as_ptr(), 0, &mut ctr_base_freq) };
                 let _ = unsafe { PdhAddEnglishCounterW(pdh_query, p_perf.as_ptr(), 0, &mut ctr_perf_pct) };
                 let _ = unsafe { PdhAddEnglishCounterW(pdh_query, p_act.as_ptr(), 0, &mut ctr_actual_freq) };
                 let _ = unsafe { PdhAddEnglishCounterW(pdh_query, p_tz.as_ptr(), 0, &mut ctr_thermal) };
+                let _ = unsafe { PdhAddEnglishCounterW(pdh_query, p_pg.as_ptr(), 0, &mut ctr_pages_sec) };
+                let _ = unsafe { PdhAddEnglishCounterW(pdh_query, p_dk.as_ptr(), 0, &mut ctr_disk_pct) };
                 let _ = unsafe { PdhCollectQueryData(pdh_query) };
             }
             Self {
@@ -394,6 +406,8 @@ mod imp {
                 ctr_perf_pct,
                 ctr_actual_freq,
                 ctr_thermal,
+                ctr_pages_sec,
+                ctr_disk_pct,
             }
         }
 
@@ -506,6 +520,16 @@ mod imp {
                     if c > 0.0 && c < 130.0 {
                         out.acpi_temp_c = Some((c * 10.0).round() as f32 / 10.0);
                     }
+                }
+                if let Some(pg) = Self::read_scalar(self.ctr_pages_sec)
+                    && pg >= 0.0
+                {
+                    out.pages_per_sec = Some(pg.round() as f32);
+                }
+                if let Some(dk) = Self::read_scalar(self.ctr_disk_pct)
+                    && dk >= 0.0
+                {
+                    out.disk_time_pct = Some((dk * 10.0).round() as f32 / 10.0);
                 }
             }
 

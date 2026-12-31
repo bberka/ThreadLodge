@@ -1077,7 +1077,16 @@ mod imp {
         });
     }
 
-    fn handle_creation_time_100ns(handle: HANDLE) -> Result<u64> {
+    pub(crate) fn nt_query_system_information(
+        info_class: i32,
+        info: *mut c_void,
+        info_len: u32,
+        return_len: *mut u32,
+    ) -> i32 {
+        unsafe { NtQuerySystemInformation(info_class, info, info_len, return_len) }
+    }
+
+    pub(crate) fn handle_creation_time_100ns(handle: HANDLE) -> Result<u64> {
         let mut creation: FILETIME = unsafe { zeroed() };
         let mut exit: FILETIME = unsafe { zeroed() };
         let mut kernel: FILETIME = unsafe { zeroed() };
@@ -1088,7 +1097,7 @@ mod imp {
         Ok(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
     }
 
-    fn is_process_critical_handle(handle: HANDLE) -> Result<bool> {
+    pub(crate) fn is_process_critical_handle(handle: HANDLE) -> Result<bool> {
         let mut critical = 0i32;
         if unsafe { IsProcessCritical(handle, &mut critical) } == 0 {
             bail!("IsProcessCritical check failed");
@@ -2153,6 +2162,150 @@ mod imp {
         }
         Ok(())
     }
+
+    pub fn process_exe_path(pid: u32) -> Option<String> {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe { CloseHandle(h) };
+        if ok != 0 && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+
+    pub fn query_process_command_line(pid: u32) -> Option<String> {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        unsafe {
+            let _ = NtQueryInformationProcess(
+                h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        let mut out = None;
+        if needed > 0 && needed <= 128 * 1024 {
+            let words = (needed as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let st = unsafe {
+                NtQueryInformationProcess(
+                    h,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    buf.as_mut_ptr() as *mut c_void,
+                    (buf.len() * size_of::<u64>()) as u32,
+                    &mut needed,
+                )
+            };
+            if st == 0 {
+                let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+                let buf_start = buf.as_ptr() as usize;
+                let buf_end = buf_start + (needed as usize).min(buf.len() * size_of::<u64>());
+                let ptr_addr = us.buffer as usize;
+                let byte_len = us.length as usize;
+                if !us.buffer.is_null()
+                    && byte_len > 0
+                    && byte_len % 2 == 0
+                    && ptr_addr % std::mem::align_of::<u16>() == 0
+                    && ptr_addr >= buf_start
+                    && ptr_addr.saturating_add(byte_len) <= buf_end
+                {
+                    let slice = unsafe { std::slice::from_raw_parts(us.buffer, byte_len / 2) };
+                    out = Some(String::from_utf16_lossy(slice));
+                }
+            }
+        }
+        unsafe { CloseHandle(h) };
+        out
+    }
+
+    pub fn active_processor_group_count() -> u16 {
+        unsafe extern "system" {
+            fn GetActiveProcessorGroupCount() -> u16;
+        }
+        unsafe { GetActiveProcessorGroupCount() }.max(1)
+    }
+
+    /// Processor Group Extender (>64-thread CPUs): distributes a process's threads
+    /// across active Windows processor groups using `SetThreadGroupAffinity`.
+    /// Safely returns `Ok(0)` on single-group (<=64T) systems.
+    pub fn apply_group_extender(pid: u32, expected_creation_100ns: u64) -> Result<u32> {
+        let groups = active_processor_group_count();
+        if groups <= 1 {
+            return Ok(0);
+        }
+        #[repr(C)]
+        struct GroupAffinity {
+            mask: usize,
+            group: u16,
+            reserved: [u16; 3],
+        }
+        unsafe extern "system" {
+            fn GetActiveProcessorCount(group_number: u16) -> u32;
+            fn SetThreadGroupAffinity(
+                h_thread: HANDLE,
+                group_affinity: *const GroupAffinity,
+                prev: *mut GroupAffinity,
+            ) -> i32;
+        }
+        // Verify process identity first so PID reuse never touches the wrong process.
+        let _proc = open_verified_process(pid, expected_creation_100ns, PROCESS_QUERY_LIMITED_INFORMATION)?;
+
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            bail!("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed");
+        }
+        let mut te: THREADENTRY32 = unsafe { zeroed() };
+        te.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut moved = 0u32;
+        let mut idx = 0u16;
+        if unsafe { Thread32First(snap, &mut te) } != 0 {
+            loop {
+                if te.th32OwnerProcessID == pid {
+                    let g = idx % groups;
+                    idx = idx.wrapping_add(1);
+                    let cnt = unsafe { GetActiveProcessorCount(g) }.clamp(1, usize::BITS);
+                    let mask: usize = if cnt >= usize::BITS { usize::MAX } else { (1usize << cnt) - 1 };
+                    let th = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, te.th32ThreadID) };
+                    if !th.is_null() {
+                        let ga = GroupAffinity {
+                            mask,
+                            group: g,
+                            reserved: [0; 3],
+                        };
+                        if unsafe { SetThreadGroupAffinity(th, &ga, std::ptr::null_mut()) } != 0 {
+                            moved += 1;
+                        }
+                        unsafe { CloseHandle(th) };
+                    }
+                }
+                te.dwSize = size_of::<THREADENTRY32>() as u32;
+                if unsafe { Thread32Next(snap, &mut te) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        Ok(moved)
+    }
+    pub fn process_creation_time(pid: u32) -> Option<u64> {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let oh = OwnedHandle(h);
+        handle_creation_time_100ns(oh.0).ok()
+    }
 }
 
 #[cfg(not(windows))]
@@ -2201,6 +2354,11 @@ mod imp {
     pub fn prune_job_handles(_live: &std::collections::HashSet<(u32, u64)>) {}
     pub fn pick_open_file(_title: &str) -> Option<String> { None }
     pub fn relaunch_elevated(_args: &str) -> Result<()> { bail!("not_windows") }
+    pub fn process_exe_path(_pid: u32) -> Option<String> { None }
+    pub fn query_process_command_line(_pid: u32) -> Option<String> { None }
+    pub fn active_processor_group_count() -> u16 { 1 }
+    pub fn apply_group_extender(_pid: u32, _ct: u64) -> Result<u32> { Ok(0) }
+    pub fn process_creation_time(_pid: u32) -> Option<u64> { None }
     pub fn apply_rule_to_process(proc_entry: &ProcessEntry, rule: &Rule, _dry_run: bool) -> ApplyOutcome {
         ApplyOutcome {
             pid: proc_entry.pid,
@@ -2214,10 +2372,11 @@ mod imp {
 }
 
 pub use imp::{
-    apply_rule_to_process, detect_session_state, foreground_pid, get_process_priority,
-    idle_duration_secs, is_elevated, list_processes, memory_status, open_file_location,
-    pick_open_file, prune_job_handles, query_per_core_perf, relaunch_elevated, restart_process,
-    run_memory_clean,
+    active_processor_group_count, apply_group_extender, apply_rule_to_process,
+    detect_session_state, foreground_pid, get_process_priority, idle_duration_secs, is_elevated,
+    list_processes, memory_status, open_file_location, pick_open_file, process_exe_path,
+    prune_job_handles, query_per_core_perf, query_process_command_line, relaunch_elevated,
+    restart_process, run_memory_clean, process_creation_time,
     set_app_gpu_preference, set_keep_awake, set_process_affinity, set_process_cpu_set_ids,
     set_process_eco_mode, set_process_ignore_timer_res, set_process_io_priority,
     set_process_memory_priority, set_process_page_priority, set_process_priority,
@@ -2225,4 +2384,7 @@ pub use imp::{
     terminate_process_tree, terminate_process_verified, timer_resolution_ms, trim_working_set,
 };
 #[cfg(windows)]
-pub(crate) use imp::RegCreateKeyExW;
+pub(crate) use imp::{
+    RegCreateKeyExW, handle_creation_time_100ns, is_process_critical_handle,
+    nt_query_system_information,
+};

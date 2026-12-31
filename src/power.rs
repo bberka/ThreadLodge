@@ -134,6 +134,46 @@ mod imp {
         (rc == ERROR_SUCCESS).then_some(val)
     }
 
+    pub fn read_active_ac_index(sub_str: &str, setting_str: &str) -> Option<u32> {
+        let sub = Guid::parse(sub_str).ok()?;
+        let setting = Guid::parse(setting_str).ok()?;
+        let mut active: *mut Guid = null_mut();
+        if unsafe { PowerGetActiveScheme(null_mut(), &mut active) } != ERROR_SUCCESS
+            || active.is_null()
+        {
+            return None;
+        }
+        let val = read_ac(unsafe { &*active }, &sub, &setting);
+        unsafe { LocalFree(active as *mut c_void) };
+        val
+    }
+
+    pub fn write_active_ac_index(sub_str: &str, setting_str: &str, value: u32) -> Result<()> {
+        let sub = Guid::parse(sub_str)?;
+        let setting = Guid::parse(setting_str)?;
+        let mut active: *mut Guid = null_mut();
+        if unsafe { PowerGetActiveScheme(null_mut(), &mut active) } != ERROR_SUCCESS
+            || active.is_null()
+        {
+            bail!("PowerGetActiveScheme failed");
+        }
+        let scheme = unsafe { *active };
+        let wrc = unsafe { PowerWriteACValueIndex(null_mut(), &scheme, &sub, &setting, value) };
+        let src = if wrc == ERROR_SUCCESS {
+            unsafe { PowerSetActiveScheme(null_mut(), &scheme) }
+        } else {
+            wrc
+        };
+        unsafe { LocalFree(active as *mut c_void) };
+        if wrc != ERROR_SUCCESS {
+            bail!("PowerWriteACValueIndex failed (code {wrc})");
+        }
+        if src != ERROR_SUCCESS {
+            bail!("PowerSetActiveScheme failed (code {src})");
+        }
+        Ok(())
+    }
+
     /// Duplicates the active power plan into a ThreadLodge-owned "ThreadLodge Anti-Stutter" scheme
     /// (never hijacking a user-created plan by friendly name), writes low-latency AC processor
     /// settings (EPP=0, Boost=2, ParkingMin=100%), verifies every write, rolls back on failure,
@@ -423,9 +463,15 @@ mod imp {
     pub fn delete_power_plan(_guid_str: &str) -> Result<()> {
         bail!("Only supported on Windows")
     }
+    pub fn read_active_ac_index(_sub_str: &str, _setting_str: &str) -> Option<u32> {
+        None
+    }
+    pub fn write_active_ac_index(_sub_str: &str, _setting_str: &str, _value: u32) -> Result<()> {
+        bail!("Only supported on Windows")
+    }
 }
 
 pub use imp::{
-    activate_anti_stutter_plan, get_active_plan_guid, list_power_plans,
-    restore_anti_stutter_plan, set_active_plan,
+    activate_anti_stutter_plan, get_active_plan_guid, list_power_plans, read_active_ac_index,
+    restore_anti_stutter_plan, set_active_plan, write_active_ac_index,
 };

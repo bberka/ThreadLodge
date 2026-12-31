@@ -93,6 +93,9 @@ enum Tab {
     Rules,
     ProBalance,
     PowerGame,
+    Network,
+    Services,
+    Hardware,
     Tweaks,
     Startup,
     Telemetry,
@@ -171,6 +174,14 @@ struct RuleDraft {
     watchdog: bool,
     watchdog_args: String,
     disallowed: bool,
+    max_instances: String,
+    overflow_priority: Option<PriorityClass>,
+    overflow_io_priority: Option<IoPriority>,
+    group_mem_limit_mb: String,
+    leak_alert_mb: String,
+    leak_duration_secs: String,
+    group_extender: bool,
+    ifeo_persist: bool,
     description: String,
 }
 
@@ -206,6 +217,14 @@ impl RuleDraft {
             watchdog: r.watchdog.unwrap_or(false),
             watchdog_args: r.watchdog_args.clone().unwrap_or_default(),
             disallowed: r.disallowed.unwrap_or(false),
+            max_instances: r.max_instances.map(|v| v.to_string()).unwrap_or_default(),
+            overflow_priority: r.overflow_priority,
+            overflow_io_priority: r.overflow_io_priority,
+            group_mem_limit_mb: r.group_mem_limit_mb.map(|v| v.to_string()).unwrap_or_default(),
+            leak_alert_mb: r.leak_alert_mb.map(|v| v.to_string()).unwrap_or_default(),
+            leak_duration_secs: r.leak_duration_secs.map(|v| v.to_string()).unwrap_or_default(),
+            group_extender: r.group_extender.unwrap_or(false),
+            ifeo_persist: r.ifeo_persist.unwrap_or(false),
             description: r.description.clone().unwrap_or_default(),
         }
     }
@@ -282,6 +301,14 @@ impl RuleDraft {
             watchdog_args: (!self.watchdog_args.trim().is_empty())
                 .then(|| self.watchdog_args.trim().to_string()),
             disallowed: self.disallowed.then_some(true),
+            max_instances: self.max_instances.trim().parse::<u32>().ok().filter(|&v| v > 0),
+            overflow_priority: self.overflow_priority,
+            overflow_io_priority: self.overflow_io_priority,
+            group_mem_limit_mb: self.group_mem_limit_mb.trim().parse::<u64>().ok().filter(|&v| v > 0),
+            leak_alert_mb: self.leak_alert_mb.trim().parse::<u64>().ok().filter(|&v| v > 0),
+            leak_duration_secs: self.leak_duration_secs.trim().parse::<u64>().ok().filter(|&v| v > 0),
+            group_extender: self.group_extender.then_some(true),
+            ifeo_persist: self.ifeo_persist.then_some(true),
             description: (!self.description.trim().is_empty())
                 .then(|| self.description.trim().to_string()),
             updated_at: Utc::now(),
@@ -362,6 +389,7 @@ struct ThreadLodgeApp {
     bg_busy: bool,
     is_admin: bool,
     tray: Option<TrayHandle>,
+    extra: crate::gui_extra::ExtraUiState,
 }
 
 #[derive(Clone)]
@@ -713,6 +741,25 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, tab: Tab, color: Color32) {
             );
             painter.rect_filled(r.shrink(2.0), CornerRadius::same(0), color);
         }
+        Tab::Network => {
+            painter.circle_stroke(c, 5.5, s);
+            painter.line_segment([pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)], s);
+            painter.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], s);
+        }
+        Tab::Services => {
+            for dy in [-4.0_f32, 0.0, 4.0] {
+                painter.circle_filled(pos2(c.x - 4.5, c.y + dy), 1.3, color);
+                painter.line_segment([pos2(c.x - 1.5, c.y + dy), pos2(c.x + 5.5, c.y + dy)], s);
+            }
+        }
+        Tab::Hardware => {
+            let r = Rect::from_center_size(c, Vec2::new(8.5, 8.5));
+            painter.rect_stroke(r, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            for d in [-2.5_f32, 2.5] {
+                painter.line_segment([pos2(c.x + d, r.top() - 2.2), pos2(c.x + d, r.top())], s);
+                painter.line_segment([pos2(c.x + d, r.bottom()), pos2(c.x + d, r.bottom() + 2.2)], s);
+            }
+        }
         Tab::Tweaks => {
             painter.line_segment([pos2(c.x - 5.5, c.y - 3.5), pos2(c.x + 5.5, c.y - 3.5)], s);
             painter.circle_filled(pos2(c.x - 2.0, c.y - 3.5), 2.1, color);
@@ -849,7 +896,7 @@ fn status_dot(ui: &mut egui::Ui, color: Color32) {
 
 // --- Fluent UI Primitives ---
 
-fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+pub(crate) fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(RichText::new(title).font(font_bold(22.0)).color(TEXT_PRIMARY));
     if !subtitle.is_empty() {
         ui.label(RichText::new(subtitle).font(font_regular(12.5)).color(TEXT_SECONDARY));
@@ -857,11 +904,11 @@ fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.add_space(10.0);
 }
 
-fn section_title(ui: &mut egui::Ui, title: &str) {
+pub(crate) fn section_title(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).font(font_semibold(14.5)).color(TEXT_PRIMARY));
 }
 
-fn fluent_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn fluent_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -873,7 +920,7 @@ fn fluent_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn primary_btn(ui: &mut egui::Ui, label: &str) -> bool {
+pub(crate) fn primary_btn(ui: &mut egui::Ui, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_semibold(13.0), Color32::WHITE);
     let size = Vec2::new(galley.size().x + 28.0, INPUT_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -893,7 +940,7 @@ fn primary_btn(ui: &mut egui::Ui, label: &str) -> bool {
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn secondary_btn(ui: &mut egui::Ui, label: &str) -> bool {
+pub(crate) fn secondary_btn(ui: &mut egui::Ui, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
     let size = Vec2::new(galley.size().x + 24.0, INPUT_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -931,7 +978,7 @@ fn secondary_btn_tip(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
     resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn danger_btn(ui: &mut egui::Ui, label: &str) -> bool {
+pub(crate) fn danger_btn(ui: &mut egui::Ui, label: &str) -> bool {
     let col = STATUS_RED;
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), col);
     let size = Vec2::new(galley.size().x + 24.0, INPUT_H);
@@ -1096,7 +1143,7 @@ fn fluent_text_input(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f
     inner_resp.unwrap()
 }
 
-fn fluent_search_box(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f32) {
+pub(crate) fn fluent_search_box(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f32) {
     let w = width.min(ui.available_width().max(180.0));
     egui::Frame::new()
         .fill(BG_INPUT)
@@ -1464,16 +1511,26 @@ fn responsive_slider_u32(ui: &mut egui::Ui, val: &mut u32, range: std::ops::Rang
     ui.add(egui::Slider::new(val, range)).changed()
 }
 
-enum BgResult {
+pub(crate) enum BgResult {
     RestartDone(String, Result<(), String>),
     MemoryCleanDone(MemoryCleanAction, Result<f64, String>),
     AntiStutterActivated(Result<(Option<String>, PowerPlan), String>),
     AntiStutterRestored(Result<Option<String>, String>),
     ImportFilePicked(Option<String>),
+    InspectDone(crate::inspector::ProcessInspection),
+    HandlesDone(Result<Vec<crate::handles::HandleMatch>, String>),
+    UpdateCheckDone(Result<crate::updater::UpdateInfo, String>),
+    UpdateStageDone(Result<String, String>),
+    NetLoaded(Vec<crate::network::NetConnection>),
+    ServicesLoaded(Result<Vec<crate::services::ServiceEntry>, String>),
+    PciLoaded(Vec<crate::interrupts::PciInterruptDevice>),
+    IfeoLoaded(Vec<crate::ifeo::IfeoEntry>),
+    ActionMsg(String, &'static str), // (status_msg, refresh_kind: ""|"net"|"svc"|"pci"|"ifeo")
 }
 
 enum ProcAction {
     AddRule(String),
+    Inspect(u32, u64, Option<String>),
     Trim(u32, String),
     Eco(u32, String, bool),
     Priority(u32, String, PriorityClass),
@@ -1582,6 +1639,10 @@ fn render_process_menu(
             if close_on_pick { ui.close_menu(); }
         }
     });
+    if menu_item_icon(ui, Some(MenuIcon::List), "Inspect (Threads / DLLs / Net)", false) {
+        *action = Some(ProcAction::Inspect(pid, creation_time_100ns, exe_path.map(String::from)));
+        if close_on_pick { ui.close_menu(); }
+    }
     if let Some(exe) = exe_path {
         ui.separator();
         if menu_item_icon(ui, Some(MenuIcon::List), "Open File Location", false) {
@@ -1753,6 +1814,24 @@ impl ThreadLodgeApp {
                     }
                 });
         }
+        let mut extra = crate::gui_extra::ExtraUiState::default();
+        if cfg.settings.check_updates_on_startup {
+            crate::gui_extra::spawn_update_check(
+                cfg.settings.include_prerelease_updates,
+                &mut extra,
+                bg_tx.clone(),
+                ctx,
+            );
+        }
+        let mut extra = crate::gui_extra::ExtraUiState::default();
+        if cfg.settings.check_updates_on_startup {
+            crate::gui_extra::spawn_update_check(
+                cfg.settings.include_prerelease_updates,
+                &mut extra,
+                bg_tx.clone(),
+                ctx,
+            );
+        }
         Self {
             tab: initial_tab,
             cfg,
@@ -1823,6 +1902,7 @@ impl ThreadLodgeApp {
             bg_busy: false,
             is_admin,
             tray,
+            extra,
         }
     }
 
@@ -2098,6 +2178,82 @@ impl eframe::App for ThreadLodgeApp {
                     self.status_line = format!("{}: +{mb:.1} MB available", act.label());
                     self.refresh_diag(true);
                 }
+                BgResult::InspectDone(data) => {
+                    self.extra.inspector_loading = false;
+                    self.extra.inspector_data = Some(data);
+                }
+                BgResult::HandlesDone(res) => {
+                    self.extra.handles_busy = false;
+                    match res {
+                        Ok(list) => self.extra.handles_results = list,
+                        Err(e) => self.extra.handles_err = Some(e),
+                    }
+                }
+                BgResult::UpdateCheckDone(res) => {
+                    self.extra.update_busy = false;
+                    match res {
+                        Ok(info) => {
+                            self.extra.update_status = if info.update_available {
+                                format!("Update available: {} (current v{})", info.tag_name, info.current_version)
+                            } else {
+                                format!("Up to date (v{})", info.current_version)
+                            };
+                            self.extra.update_info = Some(info);
+                        }
+                        Err(e) => {
+                            self.extra.update_status = format!("Update check failed: {e}");
+                        }
+                    }
+                }
+                BgResult::UpdateStageDone(res) => {
+                    self.extra.update_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.extra.update_status = msg.clone();
+                            self.status_line = msg;
+                        }
+                        Err(e) => {
+                            self.extra.update_status = format!("Download failed: {e}");
+                            self.status_line = format!("Update download failed: {e}");
+                        }
+                    }
+                }
+                BgResult::NetLoaded(list) => {
+                    self.extra.net_connections = list;
+                    self.extra.net_loading = false;
+                    self.extra.net_loaded = true;
+                }
+                BgResult::ServicesLoaded(res) => {
+                    self.extra.svc_loading = false;
+                    self.extra.svc_loaded = true;
+                    match res {
+                        Ok(list) => {
+                            self.extra.services = list;
+                            self.extra.svc_err = None;
+                        }
+                        Err(e) => self.extra.svc_err = Some(e),
+                    }
+                }
+                BgResult::PciLoaded(list) => {
+                    self.extra.pci_devices = list;
+                    self.extra.pci_loading = false;
+                    self.extra.pci_loaded = true;
+                }
+                BgResult::IfeoLoaded(list) => {
+                    self.extra.ifeo_entries = list;
+                    self.extra.ifeo_loading = false;
+                    self.extra.ifeo_loaded = true;
+                }
+                BgResult::ActionMsg(msg, kind) => {
+                    self.status_line = msg;
+                    match kind {
+                        "net" => self.extra.net_loaded = false,
+                        "svc" => self.extra.svc_loaded = false,
+                        "pci" => self.extra.pci_loaded = false,
+                        "ifeo" => self.extra.ifeo_loaded = false,
+                        _ => {}
+                    }
+                }
                 BgResult::MemoryCleanDone(_act, Err(e)) => {
                     self.bg_busy = false;
                     self.status_line = format!("Memory tool error: {e}");
@@ -2271,8 +2427,12 @@ impl eframe::App for ThreadLodgeApp {
             }
         }
 
+        let etw_dirty = self.rt.etw.as_ref().map(|m| m.take_dirty()).unwrap_or(false);
         let poll = Duration::from_millis(self.cfg.settings.poll_interval_ms.max(500));
-        if self.guard_enabled && self.last_guard_tick.elapsed() >= poll {
+        if self.guard_enabled
+            && (self.last_guard_tick.elapsed() >= poll
+                || (etw_dirty && self.last_guard_tick.elapsed() >= Duration::from_millis(250)))
+        {
             self.run_apply(false, true);
             self.last_guard_tick = Instant::now();
         } else if matches!(self.tab, Tab::Processes | Tab::Performance)
@@ -2421,6 +2581,9 @@ impl eframe::App for ThreadLodgeApp {
                 self.nav_item(ui, Tab::Rules, "Rules");
                 self.nav_item(ui, Tab::ProBalance, "ProBalance & Trim");
                 self.nav_item(ui, Tab::PowerGame, "Power & Game");
+                self.nav_item(ui, Tab::Network, "Network");
+                self.nav_item(ui, Tab::Services, "Services");
+                self.nav_item(ui, Tab::Hardware, "Hardware & IFEO");
                 self.nav_item(ui, Tab::Tweaks, "Tweaks");
                 self.nav_item(ui, Tab::Startup, "Startup Apps");
                 self.nav_item(ui, Tab::Telemetry, "Usage Log");
@@ -2439,6 +2602,13 @@ impl eframe::App for ThreadLodgeApp {
                 Tab::Rules => self.ui_rules(ui),
                 Tab::ProBalance => self.ui_probalance(ui),
                 Tab::PowerGame => self.ui_power_game(ui),
+                Tab::Network => crate::gui_extra::draw_network_tab(ui, &mut self.extra, &self.procs, self.bg_tx.clone(), &mut self.status_line),
+                Tab::Services => crate::gui_extra::draw_services_tab(ui, &mut self.extra, self.bg_tx.clone(), &mut self.status_line),
+                Tab::Hardware => {
+                    if crate::gui_extra::draw_hardware_tab(ui, &mut self.extra, &mut self.cfg, self.is_admin, self.bg_tx.clone(), &mut self.status_line) {
+                        self.save();
+                    }
+                }
                 Tab::Tweaks => self.ui_tweaks(ui),
                 Tab::Startup => self.ui_startup(ui),
                 Tab::Telemetry => self.ui_telemetry(ui),
@@ -3042,6 +3212,13 @@ impl eframe::App for ThreadLodgeApp {
                 self.elevation_dialog = Some(dlg);
             }
         }
+
+        // Ctrl+F opens Open Handles / Locked File finder anywhere in the app.
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))) {
+            self.extra.handles_open = true;
+        }
+        crate::gui_extra::draw_inspector_window(ctx, &mut self.extra);
+        crate::gui_extra::draw_handles_window(ctx, &mut self.extra, &self.procs, self.bg_tx.clone(), &mut self.status_line);
     }
 }
 
@@ -3570,6 +3747,27 @@ impl ThreadLodgeApp {
                         });
                     }
                 });
+
+                let etw_st = self.rt.etw.as_ref().map(|m| m.status()).unwrap_or_else(|| crate::etw::EtwStatus {
+                    active: false,
+                    events_received: 0,
+                    note: if self.cfg.settings.etw_monitor_enabled {
+                        "ETW starts on next guard tick".into()
+                    } else {
+                        "Polling mode (ETW disabled)".into()
+                    },
+                });
+                crate::gui_extra::draw_perf_thrash_and_dpc(
+                    ui,
+                    &self.cached_sensors,
+                    &self.rt.core_perf,
+                    self.cfg.settings.thrash_alerts_enabled,
+                    self.cfg.settings.thrash_pages_per_sec,
+                    self.cfg.settings.thrash_disk_pct,
+                    &etw_st.note,
+                    etw_st.active,
+                    etw_st.events_received,
+                );
             });
     }
 
@@ -3577,15 +3775,70 @@ impl ThreadLodgeApp {
         page_header(ui, "Processes", "Right-click any row or open the 3-dot menu for priority, EcoQoS, trimming, and lists");
 
         ui.horizontal(|ui| {
-            fluent_search_box(ui, &mut self.proc_filter, "Search by name, title, or PID...", 360.0);
+            fluent_search_box(ui, &mut self.proc_filter, "Search by name, title, or PID...", 260.0);
+            ui.add_space(6.0);
+            for (lbl, mode) in [
+                ("Flat", crate::gui_extra::ProcViewMode::Flat),
+                ("Grouped", crate::gui_extra::ProcViewMode::Grouped),
+                ("Tree", crate::gui_extra::ProcViewMode::Tree),
+            ] {
+                if ui.selectable_label(self.extra.proc_view == mode, lbl).clicked() {
+                    self.extra.proc_view = mode;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_btn(ui, "Refresh") {
                     self.refresh_procs();
+                }
+                if secondary_btn(ui, "Find Handles (Ctrl+F)") {
+                    self.extra.handles_open = true;
                 }
                 ui.label(RichText::new(format!("{} running", self.procs.len())).font(font_regular(12.5)).color(TEXT_SECONDARY));
             });
         });
         ui.add_space(10.0);
+
+        if self.extra.proc_view != crate::gui_extra::ProcViewMode::Flat {
+            let mut inspect_req: Option<(u32, u64, Option<String>)> = None;
+            let mut filter_req: Option<String> = None;
+            match self.extra.proc_view {
+                crate::gui_extra::ProcViewMode::Grouped => {
+                    crate::gui_extra::draw_grouped_processes(
+                        ui,
+                        &self.procs,
+                        &self.proc_filter,
+                        &mut self.extra.expanded_groups,
+                        &mut inspect_req,
+                        &mut filter_req,
+                    );
+                }
+                crate::gui_extra::ProcViewMode::Tree => {
+                    crate::gui_extra::draw_tree_processes(
+                        ui,
+                        &self.procs,
+                        &self.proc_filter,
+                        &mut inspect_req,
+                    );
+                }
+                crate::gui_extra::ProcViewMode::Flat => {}
+            }
+            if let Some((pid, ct, exe)) = inspect_req {
+                crate::gui_extra::spawn_inspector(
+                    pid,
+                    ct,
+                    exe,
+                    &self.procs,
+                    &mut self.extra,
+                    self.bg_tx.clone(),
+                    ui.ctx(),
+                );
+            }
+            if let Some(name) = filter_req {
+                self.proc_filter = name;
+                self.extra.proc_view = crate::gui_extra::ProcViewMode::Flat;
+            }
+            return;
+        }
 
         let fl = self.proc_filter.to_ascii_lowercase();
         let mut rows: Vec<&ProcessEntry> = self
@@ -3910,6 +4163,17 @@ impl ThreadLodgeApp {
                     ui.ctx().copy_text(t.clone());
                     self.status_line = format!("Copied '{t}'");
                 }
+                ProcAction::Inspect(pid, ct, exe) => {
+                    crate::gui_extra::spawn_inspector(
+                        pid,
+                        ct,
+                        exe,
+                        &self.procs,
+                        &mut self.extra,
+                        self.bg_tx.clone(),
+                        ui.ctx(),
+                    );
+                }
             }
         }
     }
@@ -4007,6 +4271,14 @@ impl ThreadLodgeApp {
                         watchdog: false,
                         watchdog_args: String::new(),
                         disallowed: false,
+                        max_instances: String::new(),
+                        overflow_priority: None,
+                        overflow_io_priority: None,
+                        group_mem_limit_mb: String::new(),
+                        leak_alert_mb: String::new(),
+                        leak_duration_secs: String::new(),
+                        group_extender: false,
+                        ifeo_persist: false,
                         description: String::new(),
                     });
                     self.rule_draft_err = None;
@@ -4046,6 +4318,14 @@ impl ThreadLodgeApp {
                         watchdog: None,
                         watchdog_args: None,
                         disallowed: None,
+                        max_instances: None,
+                        overflow_priority: None,
+                        overflow_io_priority: None,
+                        group_mem_limit_mb: None,
+                        leak_alert_mb: None,
+                        leak_duration_secs: None,
+                        group_extender: None,
+                        ifeo_persist: None,
                         description: None,
                         updated_at: Utc::now(),
                     };
@@ -4612,6 +4892,37 @@ impl ThreadLodgeApp {
                 fluent_toggle(ui, &mut draft.instance_balancer, "Instance balancer");
                 fluent_toggle(ui, &mut draft.watchdog, "Watchdog");
                 fluent_toggle(ui, &mut draft.disallowed, "Disallowed (terminate)");
+                fluent_toggle(ui, &mut draft.group_extender, "Group extender (>64T)");
+                fluent_toggle(ui, &mut draft.ifeo_persist, "IFEO persist (Admin)");
+            });
+            ui.add_space(4.0);
+            form_row(ui, "Max instances / Group MB", |ui| {
+                fluent_text_input(ui, &mut draft.max_instances, "e.g. 6", 76.0);
+                fluent_text_input(ui, &mut draft.group_mem_limit_mb, "RAM MB", 96.0);
+            });
+            form_row(ui, "Overflow CPU / I/O", |ui| {
+                egui::ComboBox::from_id_salt("re_ov_prio")
+                    .width(110.0)
+                    .selected_text(draft.overflow_priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "Idle (def)".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.overflow_priority, None, "Idle (default)");
+                        for p in [PriorityClass::Idle, PriorityClass::BelowNormal, PriorityClass::Normal] {
+                            ui.selectable_value(&mut draft.overflow_priority, Some(p), format!("{p:?}"));
+                        }
+                    });
+                egui::ComboBox::from_id_salt("re_ov_io")
+                    .width(110.0)
+                    .selected_text(draft.overflow_io_priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "VeryLow (def)".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.overflow_io_priority, None, "VeryLow (default)");
+                        for io in [IoPriority::VeryLow, IoPriority::Low, IoPriority::Normal] {
+                            ui.selectable_value(&mut draft.overflow_io_priority, Some(io), format!("{io:?}"));
+                        }
+                    });
+            });
+            form_row(ui, "Leak alert MB / secs", |ui| {
+                fluent_text_input(ui, &mut draft.leak_alert_mb, "e.g. 4096", 96.0);
+                fluent_text_input(ui, &mut draft.leak_duration_secs, "secs", 76.0);
             });
             if draft.watchdog {
                 ui.add_space(4.0);
@@ -5855,6 +6166,30 @@ impl ThreadLodgeApp {
                         self.dirty = true;
                     }
                     ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.etw_monitor_enabled, "Hybrid ETW process-start monitor (Admin, polling fallback)") {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.thrash_alerts_enabled, "Memory / disk thrashing alerts (Performance tab)") {
+                        self.dirty = true;
+                    }
+                    if self.cfg.settings.thrash_alerts_enabled {
+                        let mut pgs = self.cfg.settings.thrash_pages_per_sec as u32;
+                        let mut dsk = self.cfg.settings.thrash_disk_pct as u32;
+                        form_row(ui, "Thrash Pages/sec limit", |ui| {
+                            if responsive_slider_u32(ui, &mut pgs, 5_000..=100_000) {
+                                self.cfg.settings.thrash_pages_per_sec = pgs as f64;
+                                self.dirty = true;
+                            }
+                        });
+                        form_row(ui, "Thrash Disk % limit", |ui| {
+                            if responsive_slider_u32(ui, &mut dsk, 50..=100) {
+                                self.cfg.settings.thrash_disk_pct = dsk as f64;
+                                self.dirty = true;
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
                     if fluent_toggle(ui, &mut self.cfg.settings.hide_when_minimized, "Hide when minimized (send to tray)") {
                         self.dirty = true;
                     }
@@ -5917,6 +6252,26 @@ impl ThreadLodgeApp {
                         self.dirty = true;
                     }
                     ui.add_space(4.0);
+                    form_row(ui, "Notification level", |ui| {
+                        egui::ComboBox::from_id_salt("notify_lvl")
+                            .width(160.0)
+                            .selected_text(self.cfg.settings.notify_level.label())
+                            .show_ui(ui, |ui| {
+                                for lvl in [
+                                    crate::config::NotifyLevel::All,
+                                    crate::config::NotifyLevel::Important,
+                                    crate::config::NotifyLevel::Errors,
+                                ] {
+                                    if ui.selectable_value(&mut self.cfg.settings.notify_level, lvl, lvl.label()).changed() {
+                                        self.dirty = true;
+                                    }
+                                }
+                            });
+                        if secondary_btn(ui, "Test Notification") {
+                            self.status_line = "Test notification sent (ThreadLodge v0.6.0)".into();
+                        }
+                    });
+                    ui.add_space(4.0);
                     if fluent_toggle(
                         ui,
                         &mut self.cfg.settings.notify_silent_in_game,
@@ -5974,13 +6329,45 @@ impl ThreadLodgeApp {
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(8.0);
-                        if secondary_btn(ui, "Check for Updates") {
+                        if !self.extra.update_busy && secondary_btn(ui, "Check for Updates") {
+                            crate::gui_extra::spawn_update_check(
+                                self.cfg.settings.include_prerelease_updates,
+                                &mut self.extra,
+                                self.bg_tx.clone(),
+                                ui.ctx(),
+                            );
+                        }
+                        if let Some(info) = self.extra.update_info.clone()
+                            && info.update_available
+                            && info.exe_download_url.is_some()
+                            && !self.extra.update_busy
+                            && primary_btn(ui, "Download & Verify")
+                        {
+                            crate::gui_extra::spawn_update_stage(
+                                info,
+                                &mut self.extra,
+                                self.bg_tx.clone(),
+                                ui.ctx(),
+                            );
+                        }
+                        if secondary_btn(ui, "Open Releases") {
                             let _ = open_uri("https://github.com/bberka/ThreadLodge/releases");
                         }
                         if secondary_btn(ui, "Report an Issue") {
                             let _ = open_uri("https://github.com/bberka/ThreadLodge/issues");
                         }
                     });
+                    if !self.extra.update_status.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&self.extra.update_status).font(font_regular(11.5)).color(ACCENT_BLUE));
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.check_updates_on_startup, "Check for updates automatically on startup") {
+                        self.dirty = true;
+                    }
+                    if fluent_toggle(ui, &mut self.cfg.settings.include_prerelease_updates, "Include prerelease updates") {
+                        self.dirty = true;
+                    }
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(10.0);

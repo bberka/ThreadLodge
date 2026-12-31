@@ -430,6 +430,22 @@ pub struct Rule {
     #[serde(default)]
     pub disallowed: Option<bool>,
     #[serde(default)]
+    pub max_instances: Option<u32>,
+    #[serde(default)]
+    pub overflow_priority: Option<PriorityClass>,
+    #[serde(default)]
+    pub overflow_io_priority: Option<IoPriority>,
+    #[serde(default)]
+    pub group_mem_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub leak_alert_mb: Option<u64>,
+    #[serde(default)]
+    pub leak_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub group_extender: Option<bool>,
+    #[serde(default)]
+    pub ifeo_persist: Option<bool>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
@@ -835,6 +851,25 @@ impl Default for TelemetrySettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyLevel {
+    #[default]
+    All,
+    Important,
+    Errors,
+}
+
+impl NotifyLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Important => "Important",
+            Self::Errors => "Errors only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSettings {
     #[serde(default = "default_poll_ms")]
@@ -884,11 +919,39 @@ pub struct DaemonSettings {
     #[serde(default)]
     pub notify_silent_in_game: bool,
     #[serde(default)]
+    pub notify_level: NotifyLevel,
+    #[serde(default)]
     pub hotkeys_enabled: bool,
+    #[serde(default = "default_true")]
+    pub use_dark_theme: bool,
+    #[serde(default)]
+    pub minimize_on_use: bool,
+    #[serde(default)]
+    pub check_updates_on_startup: bool,
+    #[serde(default)]
+    pub include_prerelease_updates: bool,
+    #[serde(default = "default_true")]
+    pub etw_monitor_enabled: bool,
+    #[serde(default = "default_true")]
+    pub thrash_alerts_enabled: bool,
+    #[serde(default = "default_thrash_pages")]
+    pub thrash_pages_per_sec: f64,
+    #[serde(default = "default_thrash_disk")]
+    pub thrash_disk_pct: f64,
     #[serde(default)]
     pub anti_stutter_owned_guid: Option<String>,
     #[serde(default)]
     pub anti_stutter_prev_guid: Option<String>,
+    #[serde(default)]
+    pub ifeo_owned_exes: Vec<String>,
+}
+
+fn default_thrash_pages() -> f64 {
+    25_000.0
+}
+
+fn default_thrash_disk() -> f64 {
+    90.0
 }
 
 fn default_max_event_history() -> usize {
@@ -940,9 +1003,19 @@ impl Default for DaemonSettings {
             notify_errors: true,
             notify_game_mode: true,
             notify_silent_in_game: false,
+            notify_level: NotifyLevel::All,
             hotkeys_enabled: false,
+            use_dark_theme: true,
+            minimize_on_use: false,
+            check_updates_on_startup: false,
+            include_prerelease_updates: false,
+            etw_monitor_enabled: true,
+            thrash_alerts_enabled: true,
+            thrash_pages_per_sec: default_thrash_pages(),
+            thrash_disk_pct: default_thrash_disk(),
             anti_stutter_owned_guid: None,
             anti_stutter_prev_guid: None,
+            ifeo_owned_exes: Vec::new(),
         }
     }
 }
@@ -1254,6 +1327,14 @@ fn blank_rule(proc_norm: String, id: String, name: String, enabled: bool) -> Rul
         watchdog: None,
         watchdog_args: None,
         disallowed: None,
+        max_instances: None,
+        overflow_priority: None,
+        overflow_io_priority: None,
+        group_mem_limit_mb: None,
+        leak_alert_mb: None,
+        leak_duration_secs: None,
+        group_extender: None,
+        ifeo_persist: None,
         description: None,
         updated_at: Utc::now(),
     }

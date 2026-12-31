@@ -3,16 +3,25 @@
 mod autostart;
 mod config;
 mod engine;
+mod etw;
 mod gpu;
 mod gui;
+mod gui_extra;
+mod handles;
 mod hotkeys;
+mod ifeo;
+mod inspector;
+mod interrupts;
+mod network;
 mod power;
 mod runtime;
 mod sensors;
+mod services;
 mod startup;
 mod telemetry;
 mod topology;
 mod tweaks;
+mod updater;
 mod win;
 
 use anyhow::{Result, bail};
@@ -557,6 +566,14 @@ fn main() -> Result<()> {
                     watchdog,
                     watchdog_args,
                     disallowed,
+                    max_instances: None,
+                    overflow_priority: None,
+                    overflow_io_priority: None,
+                    group_mem_limit_mb: None,
+                    leak_alert_mb: None,
+                    leak_duration_secs: None,
+                    group_extender: None,
+                    ifeo_persist: None,
                     description,
                     updated_at: Utc::now(),
                 };

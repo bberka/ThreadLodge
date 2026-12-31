@@ -157,6 +157,9 @@ pub struct PerCoreTracker {
     prev: Vec<CorePerfRaw>,
     last_sample: Option<Instant>,
     pub core_pcts: Vec<f32>,
+    pub core_dpc_pcts: Vec<f32>,
+    pub core_isr_pcts: Vec<f32>,
+    pub core_int_rates: Vec<f64>,
     pub dpc_pct: f32,
     pub isr_pct: f32,
     pub interrupts_per_s: f64,
@@ -175,6 +178,9 @@ impl PerCoreTracker {
             .unwrap_or(0.0);
         if elapsed > 0.0 && self.prev.len() == cur.len() {
             let mut pcts = Vec::with_capacity(cur.len());
+            let mut dpcs = Vec::with_capacity(cur.len());
+            let mut isrs = Vec::with_capacity(cur.len());
+            let mut ints = Vec::with_capacity(cur.len());
             let mut sum_dpc = 0i64;
             let mut sum_isr = 0i64;
             let mut sum_total = 0i64;
@@ -185,6 +191,7 @@ impl PerCoreTracker {
                 let d_user = c.user_time.saturating_sub(p.user_time).max(0);
                 let d_dpc = c.dpc_time.saturating_sub(p.dpc_time).max(0);
                 let d_isr = c.interrupt_time.saturating_sub(p.interrupt_time).max(0);
+                let d_int = c.interrupt_count.wrapping_sub(p.interrupt_count) as u64;
                 // KernelTime includes IdleTime on Windows.
                 let total = d_kern.saturating_add(d_user);
                 let busy = total.saturating_sub(d_idle).max(0);
@@ -193,13 +200,29 @@ impl PerCoreTracker {
                 } else {
                     0.0
                 };
+                let c_dpc = if total > 0 {
+                    ((d_dpc as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
+                let c_isr = if total > 0 {
+                    ((d_isr as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
                 pcts.push(pct);
+                dpcs.push(c_dpc);
+                isrs.push(c_isr);
+                ints.push((d_int as f64 / elapsed).round());
                 sum_dpc = sum_dpc.saturating_add(d_dpc);
                 sum_isr = sum_isr.saturating_add(d_isr);
                 sum_total = sum_total.saturating_add(total);
-                sum_int = sum_int.saturating_add(c.interrupt_count.wrapping_sub(p.interrupt_count) as u64);
+                sum_int = sum_int.saturating_add(d_int);
             }
             self.core_pcts = pcts;
+            self.core_dpc_pcts = dpcs;
+            self.core_isr_pcts = isrs;
+            self.core_int_rates = ints;
             if sum_total > 0 {
                 self.dpc_pct = ((sum_dpc as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
                 self.isr_pct = ((sum_isr as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
@@ -207,6 +230,9 @@ impl PerCoreTracker {
             self.interrupts_per_s = (sum_int as f64 / elapsed).round();
         } else if self.core_pcts.len() != cur.len() {
             self.core_pcts = vec![0.0; cur.len()];
+            self.core_dpc_pcts = vec![0.0; cur.len()];
+            self.core_isr_pcts = vec![0.0; cur.len()];
+            self.core_int_rates = vec![0.0; cur.len()];
         }
         self.prev = cur;
         self.last_sample = Some(now);
@@ -1092,6 +1118,12 @@ pub struct RuntimeEngine {
     gpu_cache: std::sync::Arc<std::sync::Mutex<HashMap<u32, GpuProcStats>>>,
     gpu_wake: std::sync::mpsc::SyncSender<()>,
     pub last_session_state: SessionState,
+    pub etw: Option<crate::etw::EtwProcessMonitor>,
+    pub leak_since: HashMap<(u32, u64), Instant>,
+    pub leak_alerted: HashSet<(u32, u64)>,
+    pub group_extended: HashMap<(u32, u64), Instant>,
+    pub group_cap_throttled: HashMap<(u32, u64), (PriorityClass, u64)>, // (orig_prio, norm_hash/group) -> saved original priority
+    pub group_cap_names: HashMap<(u32, u64), String>,
     balanced_pids: HashSet<(u32, u64)>,
     last_keep_awake: bool,
     last_standby_purge: Option<Instant>,
@@ -1136,6 +1168,12 @@ impl Default for RuntimeEngine {
             gpu_cache,
             gpu_wake,
             last_session_state: SessionState::Active,
+            etw: None,
+            leak_since: HashMap::new(),
+            leak_alerted: HashSet::new(),
+            group_extended: HashMap::new(),
+            group_cap_throttled: HashMap::new(),
+            group_cap_names: HashMap::new(),
             balanced_pids: HashSet::new(),
             last_keep_awake: false,
             last_standby_purge: None,
@@ -1260,12 +1298,26 @@ impl RuntimeEngine {
             .tick(cfg, self.game_mode.active, &mut self.probalance);
         self.watchdog.tick(cfg, &procs, &mut self.probalance);
 
+        // Hybrid ETW lifecycle toggle.
+        if cfg.settings.etw_monitor_enabled && self.etw.is_none() {
+            self.etw = Some(crate::etw::EtwProcessMonitor::start());
+        } else if !cfg.settings.etw_monitor_enabled && self.etw.is_some() {
+            if let Some(mut m) = self.etw.take() {
+                m.stop();
+            }
+        }
+
         // Prune exited balanced PIDs and stale Job Object handles.
         let live: HashSet<(u32, u64)> = procs
             .iter()
             .map(|p| (p.pid, p.creation_time_100ns))
             .collect();
         self.balanced_pids.retain(|k| live.contains(k));
+        self.leak_since.retain(|k, _| live.contains(k));
+        self.leak_alerted.retain(|k| live.contains(k));
+        self.group_extended.retain(|k, _| live.contains(k));
+        self.group_cap_throttled.retain(|k, _| live.contains(k));
+        self.group_cap_names.retain(|k, _| live.contains(k));
         prune_job_handles(&live);
         run_instance_balancer(
             cfg,
@@ -1274,6 +1326,38 @@ impl RuntimeEngine {
             &mut self.balanced_pids,
             &mut self.probalance,
         );
+
+        // Tier 2: Group/Instance-cap rules, memory-leak watchdog & Processor Group Extender.
+        self.run_group_caps_and_leaks(cfg, &procs);
+        if crate::win::active_processor_group_count() > 1 {
+            let now_ext = Instant::now();
+            for r in cfg.rules.iter().filter(|r| r.enabled && r.group_extender.unwrap_or(false)) {
+                let norm = r.normalized_process_name();
+                for p in procs.iter().filter(|p| p.normalized_name == norm) {
+                    let key = (p.pid, p.creation_time_100ns);
+                    let due = self
+                        .group_extended
+                        .get(&key)
+                        .map(|t| now_ext.duration_since(*t) >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    if due {
+                        self.group_extended.insert(key, now_ext);
+                        if let Ok(n) = crate::win::apply_group_extender(p.pid, p.creation_time_100ns)
+                            && n > 0
+                        {
+                            self.probalance.push_event(ProBalanceEvent {
+                                timestamp: Utc::now(),
+                                kind: "balance".into(),
+                                pid: p.pid,
+                                process_name: p.name.clone(),
+                                cpu_pct: p.cpu_pct,
+                                detail: format!("Group Extender spread {n} threads across processor groups"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         self.telemetry.maybe_record(
             &cfg.telemetry,
@@ -1293,10 +1377,141 @@ impl RuntimeEngine {
         (procs, report.applied_count, report.error_count)
     }
 
+    fn run_group_caps_and_leaks(&mut self, cfg: &Config, procs: &[ProcessEntry]) {
+        let now = Instant::now();
+        for rule in cfg.rules.iter().filter(|r| r.enabled) {
+            let has_cap = rule.max_instances.is_some() || rule.group_mem_limit_mb.is_some();
+            let has_leak = rule.leak_alert_mb.is_some();
+            if !has_cap && !has_leak {
+                continue;
+            }
+            let norm = rule.normalized_process_name();
+            let mut group: Vec<&ProcessEntry> = procs
+                .iter()
+                .filter(|p| p.normalized_name == norm && p.pid > 4)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+
+            // Leak watchdog (per-process private MB held above threshold for duration).
+            if let Some(limit_mb) = rule.leak_alert_mb.filter(|&v| v > 0) {
+                let dur = Duration::from_secs(rule.leak_duration_secs.unwrap_or(60).max(10));
+                for p in &group {
+                    let key = (p.pid, p.creation_time_100ns);
+                    if p.private_mb >= limit_mb as f64 {
+                        let started = *self.leak_since.entry(key).or_insert(now);
+                        if now.duration_since(started) >= dur && self.leak_alerted.insert(key) {
+                            self.probalance.push_event(ProBalanceEvent {
+                                timestamp: Utc::now(),
+                                kind: "watchdog".into(),
+                                pid: p.pid,
+                                process_name: p.name.clone(),
+                                cpu_pct: p.cpu_pct,
+                                detail: format!(
+                                    "Leak alert: {:.0} MB private >= {} MB for {}s",
+                                    p.private_mb,
+                                    limit_mb,
+                                    dur.as_secs()
+                                ),
+                            });
+                        }
+                    } else {
+                        self.leak_since.remove(&key);
+                        self.leak_alerted.remove(&key);
+                    }
+                }
+            }
+
+            // Instance-count or group-memory cap.
+            if has_cap {
+                let total_mem_mb: f64 = group.iter().map(|p| p.private_mb).sum();
+                let mem_over = rule
+                    .group_mem_limit_mb
+                    .filter(|&v| v > 0)
+                    .map(|lim| total_mem_mb > lim as f64)
+                    .unwrap_or(false);
+                let max_n = rule.max_instances.filter(|&v| v > 0).map(|v| v as usize);
+                if mem_over {
+                    // Under memory cap, sort lightest-first so heaviest instances get throttled.
+                    group.sort_by(|a, b| a.private_mb.total_cmp(&b.private_mb));
+                } else {
+                    // Under instance cap, keep oldest instances normal and throttle newest extras.
+                    group.sort_by_key(|p| p.creation_time_100ns);
+                }
+                let overflow_start = if mem_over {
+                    group.len().min(1)
+                } else {
+                    max_n.unwrap_or(group.len()).min(group.len())
+                };
+                if overflow_start < group.len() {
+                    let ov_prio = rule.overflow_priority.unwrap_or(PriorityClass::Idle);
+                    let ov_io = rule.overflow_io_priority.unwrap_or(IoPriority::VeryLow);
+                    for p in &group[overflow_start..] {
+                        let key = (p.pid, p.creation_time_100ns);
+                        if !self.group_cap_throttled.contains_key(&key) {
+                            let orig = get_process_priority(p.pid).unwrap_or(PriorityClass::Normal);
+                            self.group_cap_throttled.insert(key, (orig, 0));
+                            self.group_cap_names.insert(key, norm.clone());
+                            let _ = set_process_priority(p.pid, ov_prio);
+                            let _ = set_process_io_priority(p.pid, ov_io);
+                            if mem_over && p.cpu_pct < 5.0 {
+                                let _ = trim_working_set(p.pid);
+                            }
+                            self.probalance.push_event(ProBalanceEvent {
+                                timestamp: Utc::now(),
+                                kind: "balance".into(),
+                                pid: p.pid,
+                                process_name: p.name.clone(),
+                                cpu_pct: p.cpu_pct,
+                                detail: if mem_over {
+                                    format!(
+                                        "Group cap ({:.0} MB): overflow -> {:?} / {:?} I/O",
+                                        total_mem_mb, ov_prio, ov_io
+                                    )
+                                } else {
+                                    format!(
+                                        "Instance cap ({}/{}): overflow -> {:?} / {:?} I/O",
+                                        group.len(),
+                                        max_n.unwrap_or(0),
+                                        ov_prio,
+                                        ov_io
+                                    )
+                                },
+                            });
+                        }
+                    }
+                } else {
+                    // Below both caps: restore previously throttled instances in this group.
+                    let to_restore: Vec<((u32, u64), PriorityClass)> = self
+                        .group_cap_names
+                        .iter()
+                        .filter(|(_, n)| *n == &norm)
+                        .filter_map(|(k, _)| self.group_cap_throttled.get(k).map(|&(op, _)| (*k, op)))
+                        .collect();
+                    for (key, orig_prio) in to_restore {
+                        let _ = set_process_priority(key.0, orig_prio);
+                        let _ = set_process_io_priority(key.0, IoPriority::Normal);
+                        self.group_cap_throttled.remove(&key);
+                        self.group_cap_names.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&mut self, cfg: &mut Config) {
+        if let Some(mut m) = self.etw.take() {
+            m.stop();
+        }
         if cfg.settings.reset_changes_on_exit {
             self.probalance.restore_all();
             self.game_mode.restore_isolation();
+            for ((pid, _ct), (orig_prio, _)) in self.group_cap_throttled.drain() {
+                let _ = set_process_priority(pid, orig_prio);
+                let _ = set_process_io_priority(pid, IoPriority::Normal);
+            }
+            self.group_cap_names.clear();
             if cfg.settings.anti_stutter_owned_guid.is_some() {
                 if crate::power::restore_anti_stutter_plan(
                     cfg.settings.anti_stutter_owned_guid.as_deref(),
