@@ -565,6 +565,9 @@ fn apply_fluent_theme(ctx: &egui::Context) {
     style.spacing.menu_margin = Margin::same(6);
     style.spacing.scroll = egui::style::ScrollStyle::solid();
     style.spacing.slider_width = 180.0;
+    style.spacing.icon_width = 20.0;
+    style.spacing.icon_width_inner = 10.0;
+    style.spacing.icon_spacing = 8.0;
 
     style.text_styles.insert(egui::TextStyle::Heading, font_semibold(18.0));
     style.text_styles.insert(egui::TextStyle::Body, font_regular(13.5));
@@ -731,9 +734,9 @@ fn draw_chevron_right(painter: &egui::Painter, c: Pos2, color: Color32) {
 }
 
 fn draw_check(painter: &egui::Painter, c: Pos2, color: Color32) {
-    let s = Stroke::new(1.6_f32, color);
-    painter.line_segment([pos2(c.x - 3.8, c.y + 0.2), pos2(c.x - 1.0, c.y + 3.2)], s);
-    painter.line_segment([pos2(c.x - 1.0, c.y + 3.2), pos2(c.x + 4.0, c.y - 3.0)], s);
+    let s = Stroke::new(1.9_f32, color);
+    painter.line_segment([pos2(c.x - 4.8, c.y + 0.3), pos2(c.x - 1.2, c.y + 4.0)], s);
+    painter.line_segment([pos2(c.x - 1.2, c.y + 4.0), pos2(c.x + 5.0, c.y - 3.8)], s);
 }
 
 fn draw_dots_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
@@ -836,6 +839,86 @@ fn danger_btn(ui: &mut egui::Ui, label: &str) -> bool {
         col,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Crisp Windows 11 checkbox (20x20 box + pointer cursor on box and label).
+fn fluent_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
+    let mut changed = false;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
+    let total_w = 20.0 + if label.is_empty() { 0.0 } else { 10.0 + galley.size().x };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        *checked = !*checked;
+        changed = true;
+    }
+    let box_rect = Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), Vec2::new(20.0, 20.0));
+    if *checked {
+        let bg = if resp.hovered() { ACCENT_BTN_HOVER } else { ACCENT_BTN };
+        ui.painter().rect_filled(box_rect, CornerRadius::same(4), bg);
+        draw_check(ui.painter(), box_rect.center(), Color32::WHITE);
+    } else {
+        let bg = if resp.hovered() { BG_HOVER } else { BG_INPUT };
+        let border = if resp.hovered() {
+            Color32::from_rgb(0x88, 0x88, 0x88)
+        } else {
+            Color32::from_rgb(0x66, 0x66, 0x66)
+        };
+        ui.painter().rect_filled(box_rect, CornerRadius::same(4), bg);
+        ui.painter().rect_stroke(
+            box_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.3_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if !label.is_empty() {
+        ui.painter().galley(
+            pos2(box_rect.right() + 10.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            TEXT_PRIMARY,
+        );
+    }
+    changed
+}
+
+/// Crisp Windows 11 radio button (18x18 ring + pointer cursor on ring and label).
+fn fluent_radio<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, label: &str) -> bool {
+    let selected = *current == value;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
+    let total_w = 18.0 + 10.0 + galley.size().x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let c = pos2(rect.left() + 9.0, rect.center().y);
+    if selected {
+        let bg = if resp.hovered() { ACCENT_BTN_HOVER } else { ACCENT_BTN };
+        ui.painter().circle_filled(c, 9.0, bg);
+        ui.painter().circle_filled(c, 4.2, Color32::WHITE);
+    } else {
+        let bg = if resp.hovered() { BG_HOVER } else { BG_INPUT };
+        let border = if resp.hovered() {
+            Color32::from_rgb(0x88, 0x88, 0x88)
+        } else {
+            Color32::from_rgb(0x66, 0x66, 0x66)
+        };
+        ui.painter().circle_filled(c, 9.0, bg);
+        ui.painter().circle_stroke(c, 9.0, Stroke::new(1.3_f32, border));
+    }
+    ui.painter().galley(
+        pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT_PRIMARY,
+    );
+    if resp.clicked() && !selected {
+        *current = value;
+        true
+    } else {
+        false
+    }
 }
 
 /// Crisp Windows 11 pill toggle switch.
@@ -1027,19 +1110,19 @@ fn menu_item_icon(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, danger
 fn menu_checkbox(ui: &mut egui::Ui, checked: bool, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
     let w = ui.available_width().max(galley.size().x + 44.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(5), BG_HOVER);
     }
-    let box_rect = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::new(14.0, 14.0));
+    let box_rect = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::new(18.0, 18.0));
     if checked {
-        ui.painter().rect_filled(box_rect, CornerRadius::same(3), ACCENT_BTN);
+        ui.painter().rect_filled(box_rect, CornerRadius::same(4), ACCENT_BTN);
         draw_check(ui.painter(), box_rect.center(), Color32::WHITE);
     } else {
-        ui.painter().rect_stroke(box_rect, CornerRadius::same(3), Stroke::new(1.2_f32, TEXT_SECONDARY), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(box_rect, CornerRadius::same(4), Stroke::new(1.3_f32, TEXT_SECONDARY), egui::StrokeKind::Inside);
     }
     ui.painter().galley(
-        pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.left() + 36.0, rect.center().y - galley.size().y / 2.0),
         galley,
         TEXT_PRIMARY,
     );
@@ -3683,14 +3766,10 @@ impl ThreadLodgeApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
                         ui.label(RichText::new("Mode:").font(font_semibold(12.5)).color(TEXT_SECONDARY));
                         for mode in [GameBoostMode::Automatic, GameBoostMode::Isolation] {
-                            if ui
-                                .radio_value(&mut self.cfg.game_mode.boost_mode, mode, mode.label())
-                                .changed()
-                            {
-                                changed = true;
-                            }
+                            changed |= fluent_radio(ui, &mut self.cfg.game_mode.boost_mode, mode, mode.label());
                         }
                     });
                     ui.label(
@@ -3970,11 +4049,11 @@ impl ThreadLodgeApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 6.0);
-                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_power_plan, "Power plan changes").changed();
-                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_monitoring, "Process monitoring events").changed();
-                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_errors, "Error notifications").changed();
-                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_game_mode, "Game Boost notifications").changed();
+                        ui.spacing_mut().item_spacing = Vec2::new(20.0, 10.0);
+                        self.dirty |= fluent_checkbox(ui, &mut self.cfg.settings.notify_power_plan, "Power plan changes");
+                        self.dirty |= fluent_checkbox(ui, &mut self.cfg.settings.notify_monitoring, "Process monitoring events");
+                        self.dirty |= fluent_checkbox(ui, &mut self.cfg.settings.notify_errors, "Error notifications");
+                        self.dirty |= fluent_checkbox(ui, &mut self.cfg.settings.notify_game_mode, "Game Boost notifications");
                     });
                     ui.add_space(8.0);
                     if secondary_btn(ui, "Open Windows notification settings") {
