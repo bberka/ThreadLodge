@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Launcher / app tile icon: white ThreadLodge mark on Lodge brand purple. -->
+  <rect width="512" height="512" rx="112" fill="#6254D7"/>
+  <g transform="translate(96 96) scale(2.5)">
+    <path d="M12 36 64 10l52 26-52 26Z" fill="#fff" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
+    <path d="M12 64 64 90l52-26" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M12 90 64 116l52-26" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

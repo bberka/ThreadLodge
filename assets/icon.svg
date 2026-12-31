@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- ThreadLodge mark: signature Lodge top diamond layer over two parallel CPU/thread lane chevrons. -->
+  <path d="M12 36 64 10l52 26-52 26Z" fill="#6254D7" stroke="#6254D7" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M12 64 64 90l52-26" fill="none" stroke="#6254D7" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M12 90 64 116l52-26" fill="none" stroke="#6254D7" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
