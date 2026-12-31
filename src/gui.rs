@@ -390,6 +390,7 @@ struct ThreadLodgeApp {
     is_admin: bool,
     tray: Option<TrayHandle>,
     extra: crate::gui_extra::ExtraUiState,
+    icon_cache: crate::icons::IconCache,
 }
 
 #[derive(Clone)]
@@ -1477,6 +1478,101 @@ fn draw_sparkline(
     painter.add(Shape::line(points, Stroke::new(1.8_f32, line_color)));
 }
 
+fn fluent_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    desired_w: f32,
+    desired_h: f32,
+    body: impl FnOnce(&mut egui::Ui, f32),
+    footer: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 48.0).clamp(320.0, desired_w);
+    let max_h = (screen.height() - 64.0).clamp(220.0, desired_h);
+    let inner_w = (max_w - 32.0).max(260.0);
+    let body_max_h = (max_h - 116.0).max(100.0);
+    let mut closed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    // Full-screen translucent dim backdrop blocking stray clicks behind the modal.
+    egui::Area::new(egui::Id::new(format!("{id}_backdrop")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            let _ = resp;
+        });
+
+    egui::Area::new(egui::Id::new(format!("{id}_card")))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(egui::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: Color32::from_black_alpha(160),
+                })
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+
+                    // Pinned Header with explicit X close button
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).font(font_semibold(15.0)).color(TEXT_PRIMARY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (x_rect, x_resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                            if x_resp.hovered() {
+                                ui.painter().rect_filled(x_rect, CornerRadius::same(4), BG_HOVER);
+                            }
+                            let col = if x_resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                            draw_close_x(ui.painter(), x_rect.center(), 5.0, col);
+                            if x_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close (Esc)").clicked() {
+                                closed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Strictly bounded scrollable body
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("{id}_scroll"))
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width((inner_w - 14.0).max(200.0));
+                            ui.set_max_width((inner_w - 14.0).max(200.0));
+                            body(ui, (inner_w - 14.0).max(200.0));
+                        });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Pinned Footer (always visible inside viewport)
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        footer(ui);
+                    });
+                });
+        });
+
+    !closed
+}
+
+fn modal_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.label(RichText::new(label).font(font_regular(12.0)).color(TEXT_SECONDARY));
+    add(ui);
+    ui.add_space(4.0);
+}
+
 fn form_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     let avail = ui.available_width();
     if avail < 420.0 {
@@ -1903,6 +1999,7 @@ impl ThreadLodgeApp {
             is_admin,
             tray,
             extra,
+            icon_cache: crate::icons::IconCache::new(),
         }
     }
 
@@ -2428,6 +2525,9 @@ impl eframe::App for ThreadLodgeApp {
         }
 
         let etw_dirty = self.rt.etw.as_ref().map(|m| m.take_dirty()).unwrap_or(false);
+        if self.icon_cache.poll_uploads(ctx) {
+            ctx.request_repaint();
+        }
         let poll = Duration::from_millis(self.cfg.settings.poll_interval_ms.max(500));
         if self.guard_enabled
             && (self.last_guard_tick.elapsed() >= poll
@@ -2618,16 +2718,15 @@ impl eframe::App for ThreadLodgeApp {
 
         // Confirmation dialog for Efficiency Mode (Task Manager parity).
         if let Some((pid, name, on)) = self.pending_eco.clone() {
-            let mut open = true;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("Efficiency Mode")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(400.0, 140.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let keep = fluent_modal(
+                ctx,
+                "eco_modal",
+                "Efficiency Mode",
+                420.0,
+                220.0,
+                |ui, _w| {
                     ui.label(format!(
                         "Turn {} Efficiency mode (EcoQoS) for {name} (PID {pid})?",
                         if on { "on" } else { "off" }
@@ -2638,53 +2737,52 @@ impl eframe::App for ThreadLodgeApp {
                             .font(font_regular(12.0))
                             .color(TEXT_SECONDARY),
                     );
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_btn(ui, "Confirm") {
-                            confirm = true;
-                        }
-                        if secondary_btn(ui, "Cancel") {
-                            cancel = true;
-                        }
-                    });
-                });
+                },
+                |ui| {
+                    if primary_btn(ui, "Confirm") {
+                        confirm = true;
+                    }
+                    if secondary_btn(ui, "Cancel") {
+                        cancel = true;
+                    }
+                },
+            );
             if confirm {
                 match set_process_eco_mode(pid, on) {
                     Ok(()) => self.status_line = format!("{} EcoQoS on {name} (PID {pid})", if on { "Enabled" } else { "Disabled" }),
                     Err(e) => self.status_line = format!("EcoQoS failed: {e}"),
                 }
                 self.pending_eco = None;
-            } else if cancel || !open {
+            } else if cancel || !keep {
                 self.pending_eco = None;
             }
         }
 
         // Confirmation dialog for End Process / End Process Tree.
         if let Some((pid, ct, name, tree)) = self.pending_kill.clone() {
-            let mut open = true;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new(if tree { "End Process Tree" } else { "End Process" })
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(400.0, 130.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let keep = fluent_modal(
+                ctx,
+                "kill_modal",
+                if tree { "End Process Tree" } else { "End Process" },
+                430.0,
+                200.0,
+                |ui, _w| {
                     ui.label(format!(
                         "Terminate {name} (PID {pid}){}? Unsaved work in that app may be lost.",
                         if tree { " and all child processes" } else { "" }
                     ));
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger_btn(ui, "Terminate") {
-                            confirm = true;
-                        }
-                        if secondary_btn(ui, "Cancel") {
-                            cancel = true;
-                        }
-                    });
-                });
+                },
+                |ui| {
+                    if danger_btn(ui, "Terminate") {
+                        confirm = true;
+                    }
+                    if secondary_btn(ui, "Cancel") {
+                        cancel = true;
+                    }
+                },
+            );
             if confirm {
                 let res = if tree {
                     terminate_process_tree(pid, ct, &self.procs)
@@ -2701,36 +2799,35 @@ impl eframe::App for ThreadLodgeApp {
                     Err(e) => self.status_line = format!("Terminate failed: {e}"),
                 }
                 self.pending_kill = None;
-            } else if cancel || !open {
+            } else if cancel || !keep {
                 self.pending_kill = None;
             }
         }
 
         // Confirmation dialog for Restart Process.
         if let Some((pid, ct, name, exe)) = self.pending_restart.clone() {
-            let mut open = true;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("Restart Process")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(400.0, 130.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let keep = fluent_modal(
+                ctx,
+                "restart_modal",
+                "Restart Process",
+                450.0,
+                220.0,
+                |ui, _w| {
                     ui.label(format!("Terminate and relaunch {name} (PID {pid})?"));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&exe).color(TEXT_MUTED).font(font_regular(11.5)));
-                    ui.add_space(10.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_btn(ui, "Restart") {
-                            confirm = true;
-                        }
-                        if secondary_btn(ui, "Cancel") {
-                            cancel = true;
-                        }
-                    });
-                });
+                    ui.add(egui::Label::new(RichText::new(&exe).color(TEXT_MUTED).font(font_regular(11.5))).wrap());
+                },
+                |ui| {
+                    if primary_btn(ui, "Restart") {
+                        confirm = true;
+                    }
+                    if secondary_btn(ui, "Cancel") {
+                        cancel = true;
+                    }
+                },
+            );
             if confirm {
                 if self.bg_busy {
                     self.status_line = "Another system action is still running...".into();
@@ -2746,7 +2843,7 @@ impl eframe::App for ThreadLodgeApp {
                     });
                 }
                 self.pending_restart = None;
-            } else if cancel || !open {
+            } else if cancel || !keep {
                 self.pending_restart = None;
             }
         }
@@ -2763,13 +2860,14 @@ impl eframe::App for ThreadLodgeApp {
                 list_backups().ok().and_then(|v| v.into_iter().next().map(|b| b.path))
             });
             if let Some(dlg) = self.import_dialog.as_mut() {
-                egui::Window::new("Import Rules")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .fixed_size(Vec2::new(560.0, if dlg.paste_mode { 365.0 } else { 320.0 }))
-                    .open(&mut open)
-                    .show(ctx, |ui| {
+                open = fluent_modal(
+                    ctx,
+                    "import_modal",
+                    "Import Rules",
+                    580.0,
+                    if dlg.paste_mode { 460.0 } else { 430.0 },
+                    |ui, inner_w| {
+                        let fw = (inner_w - 8.0).clamp(180.0, 360.0);
                         ui.label(
                             RichText::new("Import persistent process rules from another optimizer, backup JSON, CSV, or pasted text. A safety backup is always created first.")
                                 .font(font_regular(12.0))
@@ -2778,11 +2876,11 @@ impl eframe::App for ThreadLodgeApp {
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                            if secondary_btn(ui, if !dlg.paste_mode { "● From File" } else { "○ From File" }) {
+                            if secondary_btn(ui, if !dlg.paste_mode { "[x] From File" } else { "From File" }) {
                                 dlg.paste_mode = false;
                                 dlg.error = None;
                             }
-                            if secondary_btn(ui, if dlg.paste_mode { "● Paste Text" } else { "○ Paste Text" }) {
+                            if secondary_btn(ui, if dlg.paste_mode { "[x] Paste Text" } else { "Paste Text" }) {
                                 dlg.paste_mode = true;
                                 dlg.error = None;
                             }
@@ -2790,9 +2888,9 @@ impl eframe::App for ThreadLodgeApp {
                         ui.add_space(8.0);
 
                         if dlg.paste_mode {
-                            form_row(ui, "Format", |ui| {
+                            modal_field(ui, "Format", |ui| {
                                 egui::ComboBox::from_id_salt("import_paste_source_combo")
-                                    .width(270.0)
+                                    .width(fw)
                                     .selected_text(dlg.source.label())
                                     .show_ui(ui, |ui| {
                                         for src in [
@@ -2810,7 +2908,7 @@ impl eframe::App for ThreadLodgeApp {
                             ui.add(
                                 egui::TextEdit::multiline(&mut dlg.paste_text)
                                     .desired_rows(7)
-                                    .desired_width(f32::INFINITY)
+                                    .desired_width(inner_w - 8.0)
                                     .hint_text("Paste ThreadPilot JSON, ThreadLodge JSON, Process Lasso INI, or CSV rows..."),
                             );
                         } else {
@@ -2820,7 +2918,7 @@ impl eframe::App for ThreadLodgeApp {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                 if secondary_btn(
                                     ui,
-                                    if tp_path.is_some() { "● ThreadPilot" } else { "○ ThreadPilot" },
+                                    if tp_path.is_some() { "ThreadPilot (found)" } else { "ThreadPilot" },
                                 ) {
                                     dlg.source = ImportSource::ThreadPilot;
                                     dlg.path = tp_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2832,7 +2930,7 @@ impl eframe::App for ThreadLodgeApp {
                                 }
                                 if secondary_btn(
                                     ui,
-                                    if pl_path.is_some() { "● Process Lasso" } else { "○ Process Lasso" },
+                                    if pl_path.is_some() { "Process Lasso (found)" } else { "Process Lasso" },
                                 ) {
                                     dlg.source = ImportSource::ProcessLasso;
                                     dlg.path = pl_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2844,7 +2942,7 @@ impl eframe::App for ThreadLodgeApp {
                                 }
                                 if secondary_btn(
                                     ui,
-                                    if latest_backup.is_some() { "● Latest Backup" } else { "○ Latest Backup" },
+                                    if latest_backup.is_some() { "Latest Backup (found)" } else { "Latest Backup" },
                                 ) {
                                     dlg.source = ImportSource::ThreadLodgeJson;
                                     dlg.path = latest_backup.clone().unwrap_or_default();
@@ -2861,9 +2959,9 @@ impl eframe::App for ThreadLodgeApp {
                             });
                             if !self.backups.is_empty() {
                                 ui.add_space(6.0);
-                                form_row(ui, "Saved backup", |ui| {
+                                modal_field(ui, "Saved backup", |ui| {
                                     egui::ComboBox::from_id_salt("import_backup_combo")
-                                        .width(290.0)
+                                        .width(fw)
                                         .selected_text("Pick a snapshot...")
                                         .show_ui(ui, |ui| {
                                             for b in self.backups.iter().take(15) {
@@ -2876,11 +2974,10 @@ impl eframe::App for ThreadLodgeApp {
                                         });
                                 });
                             }
-                            ui.add_space(6.0);
-                            form_row(ui, "Format", |ui| {
+                            modal_field(ui, "Format", |ui| {
                                 let prev = dlg.source;
                                 egui::ComboBox::from_id_salt("import_source_combo")
-                                    .width(270.0)
+                                    .width(fw)
                                     .selected_text(dlg.source.label())
                                     .show_ui(ui, |ui| {
                                         for src in [
@@ -2899,11 +2996,11 @@ impl eframe::App for ThreadLodgeApp {
                                     dlg.path = p.to_string_lossy().into_owned();
                                 }
                             });
-                            ui.add_space(4.0);
-                            form_row(ui, "File path", |ui| {
+                            modal_field(ui, "File path", |ui| {
                                 ui.horizontal(|ui| {
+                                    let pw = (inner_w - 114.0).max(150.0);
                                     ui.add_sized(
-                                        [240.0, 26.0],
+                                        [pw, 28.0],
                                         egui::TextEdit::singleline(&mut dlg.path)
                                             .hint_text("Select or paste path (.json / .ini / .csv)"),
                                     );
@@ -2914,7 +3011,7 @@ impl eframe::App for ThreadLodgeApp {
                                 });
                             });
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(20.0, 6.0);
                             fluent_checkbox(ui, &mut dlg.include_disabled, "Include disabled rules");
@@ -2924,16 +3021,16 @@ impl eframe::App for ThreadLodgeApp {
                             ui.add_space(6.0);
                             ui.label(RichText::new(err).font(font_regular(11.5)).color(STATUS_RED));
                         }
-                        ui.add_space(12.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary_btn(ui, "Import") {
-                                do_import = true;
-                            }
-                            if secondary_btn(ui, "Cancel") {
-                                do_cancel = true;
-                            }
-                        });
-                    });
+                    },
+                    |ui| {
+                        if primary_btn(ui, "Import") {
+                            do_import = true;
+                        }
+                        if secondary_btn(ui, "Cancel") {
+                            do_cancel = true;
+                        }
+                    },
+                );
             }
             if do_browse {
                 if let Some(dlg) = self.import_dialog.as_mut() {
@@ -3057,29 +3154,29 @@ impl eframe::App for ThreadLodgeApp {
                     "Run Now",
                 ),
             };
-            let mut open = true;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(430.0, 148.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let keep = fluent_modal(
+                ctx,
+                "confirm_modal",
+                title,
+                450.0,
+                220.0,
+                |ui, _w| {
                     ui.label(RichText::new(body).font(font_semibold(13.0)).color(TEXT_PRIMARY));
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(RichText::new(detail).color(TEXT_SECONDARY).font(font_regular(12.0)));
-                    ui.add_space(14.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger_btn(ui, confirm_label) {
-                            confirm = true;
-                        }
-                        if secondary_btn(ui, "Cancel") {
-                            cancel = true;
-                        }
-                    });
-                });
+                },
+                |ui| {
+                    if danger_btn(ui, confirm_label) {
+                        confirm = true;
+                    }
+                    if secondary_btn(ui, "Cancel") {
+                        cancel = true;
+                    }
+                },
+            );
+            let open = keep;
             if confirm {
                 match act {
                     ConfirmAction::DeleteRule(id, name) => {
@@ -3157,41 +3254,40 @@ impl eframe::App for ThreadLodgeApp {
 
         // Elevation Required modal (Restart as Admin via UAC or copy PowerShell script).
         if let Some(dlg) = self.elevation_dialog.take() {
-            let mut open = true;
             let mut do_elevate = false;
             let mut do_copy = false;
             let mut do_cancel = false;
-            egui::Window::new(&dlg.title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(500.0, 210.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let open = fluent_modal(
+                ctx,
+                "elev_modal",
+                &dlg.title,
+                540.0,
+                300.0,
+                |ui, _w| {
                     ui.label(RichText::new(&dlg.reason).font(font_regular(12.5)).color(TEXT_PRIMARY));
                     ui.add_space(8.0);
                     ui.label(RichText::new("Admin PowerShell command:").font(font_semibold(11.5)).color(TEXT_SECONDARY));
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(BG_INPUT)
                         .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(RichText::new(&dlg.ps_script).monospace().size(11.0).color(ACCENT_BLUE)).wrap());
                         });
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_btn(ui, "Restart as Admin") {
-                            do_elevate = true;
-                        }
-                        if secondary_btn(ui, "Copy Admin Script") {
-                            do_copy = true;
-                        }
-                        if secondary_btn(ui, "Cancel") {
-                            do_cancel = true;
-                        }
-                    });
-                });
+                },
+                |ui| {
+                    if primary_btn(ui, "Restart as Admin") {
+                        do_elevate = true;
+                    }
+                    if secondary_btn(ui, "Copy Admin Script") {
+                        do_copy = true;
+                    }
+                    if secondary_btn(ui, "Cancel") {
+                        do_cancel = true;
+                    }
+                },
+            );
             if do_elevate {
                 let args = if self.guard_enabled { "gui --guard" } else { "gui" };
                 match relaunch_elevated(args) {
@@ -4046,7 +4142,17 @@ impl ThreadLodgeApp {
                                     ui.label(RichText::new(format!("{}  ", p.threads)).color(TEXT_SECONDARY).font(font_regular(12.0)));
                                 });
                                 cell(&mut row_ui, w_name, 34.0, Align::Min, |ui| {
-                                    ui.add_space(12.0);
+                                    ui.add_space(8.0);
+                                    if let Some(ref exe_p) = p.exe_path {
+                                        if let Some(tex) = self.icon_cache.get_or_request(exe_p) {
+                                            ui.image((tex.id(), Vec2::splat(16.0)));
+                                        } else {
+                                            ui.add_space(16.0);
+                                        }
+                                    } else {
+                                        ui.add_space(16.0);
+                                    }
+                                    ui.add_space(6.0);
                                     if let Some(ref title) = p.window_title {
                                         ui.add(
                                             egui::Label::new(
@@ -4346,7 +4452,7 @@ impl ThreadLodgeApp {
         ui.horizontal(|ui| {
             fluent_search_box(ui, &mut self.rule_filter, "Search rules by process name...", 340.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(RichText::new("Import from... ▾").font(font_semibold(12.5)), |ui| {
+                ui.menu_button(RichText::new("Import from...").font(font_semibold(12.5)), |ui| {
                     ui.set_min_width(250.0);
                     if menu_item_icon(ui, Some(MenuIcon::Plus), "Browse / Auto-detect file...", false) {
                         self.open_import_dialog(Some(ImportSource::Auto));
@@ -4415,8 +4521,14 @@ impl ThreadLodgeApp {
             if sort_desc { ord.reverse() } else { ord }
         });
 
-        fluent_card(ui, |ui| {
-            let total_w = (ui.available_width() - SCROLL_GUTTER).max(520.0);
+        // Map normalized process name -> exe path from live processes for rule icons.
+        let mut proc_exe_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for p in &self.procs {
+            if let Some(ref exe) = p.exe_path {
+                proc_exe_map.entry(p.normalized_name.clone()).or_insert_with(|| exe.clone());
+            }
+        }
+        fluent_card(ui, |ui| {            let total_w = (ui.available_width() - SCROLL_GUTTER).max(520.0);
             let w_on = 54.0_f32;
             let w_prio = 128.0_f32;
             let w_io = 108.0_f32;
@@ -4555,6 +4667,20 @@ impl ThreadLodgeApp {
                                     }
                                 });
                                 cell(&mut row_ui, w_name, 38.0, Align::Min, |ui| {
+                                    ui.add_space(6.0);
+                                    let icon_exe = rule
+                                        .executable_path
+                                        .as_deref()
+                                        .or_else(|| proc_exe_map.get(&rule.normalized_process_name()).map(String::as_str));
+                                    if let Some(exe_p) = icon_exe {
+                                        if let Some(tex) = self.icon_cache.get_or_request(exe_p) {
+                                            ui.image((tex.id(), Vec2::splat(16.0)));
+                                        } else {
+                                            ui.add_space(16.0);
+                                        }
+                                    } else {
+                                        ui.add_space(16.0);
+                                    }
                                     ui.add_space(6.0);
                                     let mut label = rule.process_name.clone();
                                     if let Some(p) = rule.cpu_preset { label.push_str(&format!("  [{}]", p.label())); }
@@ -4701,7 +4827,6 @@ impl ThreadLodgeApp {
         let Some(mut draft) = self.rule_draft.take() else {
             return;
         };
-        let mut keep_open = true;
         let mut cancel_clicked = false;
         let mut save_clicked = false;
         let title = if draft.editing_id.is_some() {
@@ -4711,27 +4836,26 @@ impl ThreadLodgeApp {
         };
         let l3_groups = self.rt.topology.l3_groups.clone();
         let plans = self.power_plans.clone();
-        let two_col = ctx.screen_rect().width() >= 920.0;
-        let win_w = if two_col { 860.0 } else { 560.0 };
-        let max_h = if two_col { 460.0 } else { 440.0 };
+        let err_msg = self.rule_draft_err.clone();
 
-        let draw_identity_cpu = |ui: &mut egui::Ui, draft: &mut RuleDraft| {
-            form_row(ui, "Process name", |ui| {
-                fluent_text_input(ui, &mut draft.process_name, "e.g. rustc or chrome*", 230.0);
+        let draw_identity_cpu = |ui: &mut egui::Ui, draft: &mut RuleDraft, col_w: f32| {
+            let fw = (col_w - 8.0).clamp(160.0, 340.0);
+            section_title(ui, "Rule Identity");
+            ui.add_space(4.0);
+            modal_field(ui, "Process name", |ui| {
+                fluent_text_input(ui, &mut draft.process_name, "e.g. rustc or chrome*", fw);
             });
-            form_row(ui, "Display name", |ui| {
-                fluent_text_input(ui, &mut draft.name, "Optional friendly label", 230.0);
+            modal_field(ui, "Display name", |ui| {
+                fluent_text_input(ui, &mut draft.name, "Optional friendly label", fw);
             });
-            form_row(ui, "Enabled", |ui| {
-                fluent_toggle(ui, &mut draft.enabled, "Rule active");
-            });
+            fluent_toggle(ui, &mut draft.enabled, "Rule active");
 
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             section_title(ui, "CPU, Topology & Cap");
             ui.add_space(4.0);
-            form_row(ui, "Priority", |ui| {
+            modal_field(ui, "Priority", |ui| {
                 egui::ComboBox::from_id_salt("re_prio")
-                    .width(160.0)
+                    .width(fw)
                     .selected_text(draft.priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.priority, None, "None");
@@ -4743,9 +4867,9 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "CPU preset", |ui| {
+            modal_field(ui, "CPU preset", |ui| {
                 egui::ComboBox::from_id_salt("re_preset")
-                    .width(160.0)
+                    .width(fw)
                     .selected_text(draft.cpu_preset.map(|p| p.label()).unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.cpu_preset, None, "None");
@@ -4758,26 +4882,28 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "Affinity mask", |ui| {
-                fluent_text_input(ui, &mut draft.affinity_mask, "Hex e.g. 0xffffc", 160.0);
+            modal_field(ui, "Affinity mask", |ui| {
+                fluent_text_input(ui, &mut draft.affinity_mask, "Hex e.g. 0xffffc", fw);
             });
-            form_row(ui, "CPU sets", |ui| {
-                fluent_text_input(ui, &mut draft.cpu_sets, "e.g. 0-3,8-11", 160.0);
+            modal_field(ui, "CPU sets", |ui| {
+                fluent_text_input(ui, &mut draft.cpu_sets, "e.g. 0-3,8-11", fw);
             });
-            form_row(ui, "CPU rate cap (%)", |ui| {
-                fluent_text_input(ui, &mut draft.cpu_cap_pct, "1–100 (Job Object)", 160.0);
+            modal_field(ui, "CPU rate cap (%)", |ui| {
+                fluent_text_input(ui, &mut draft.cpu_cap_pct, "1–100 (Job Object)", fw);
             });
-            form_row(ui, "Ideal processor", |ui| {
-                fluent_text_input(ui, &mut draft.ideal_processor, "CPU index (optional)", 160.0);
+            modal_field(ui, "Ideal processor", |ui| {
+                fluent_text_input(ui, &mut draft.ideal_processor, "CPU index (optional)", fw);
             });
         };
 
-        let draw_io_flags = |ui: &mut egui::Ui, draft: &mut RuleDraft| {
+        let draw_io_flags = |ui: &mut egui::Ui, draft: &mut RuleDraft, col_w: f32| {
+            let fw = (col_w - 8.0).clamp(160.0, 340.0);
+            let half = ((fw - 10.0) * 0.5).max(80.0);
             section_title(ui, "I/O, Memory & GPU");
             ui.add_space(4.0);
-            form_row(ui, "IO priority", |ui| {
+            modal_field(ui, "IO priority", |ui| {
                 egui::ComboBox::from_id_salt("re_io")
-                    .width(160.0)
+                    .width(fw)
                     .selected_text(draft.io_priority.map(|i| format!("{i:?}")).unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.io_priority, None, "None");
@@ -4786,9 +4912,9 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "Memory priority", |ui| {
+            modal_field(ui, "Memory priority", |ui| {
                 egui::ComboBox::from_id_salt("re_mem")
-                    .width(160.0)
+                    .width(fw)
                     .selected_text(draft.memory_priority.map(|m| format!("{m:?}")).unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.memory_priority, None, "None");
@@ -4800,9 +4926,9 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "Page priority", |ui| {
+            modal_field(ui, "Page priority", |ui| {
                 egui::ComboBox::from_id_salt("re_page")
-                    .width(160.0)
+                    .width(fw)
                     .selected_text(draft.page_priority.map(|p| p.to_string()).unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.page_priority, None, "None");
@@ -4818,9 +4944,9 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "GPU priority", |ui| {
+            modal_field(ui, "GPU priority", |ui| {
                 egui::ComboBox::from_id_salt("re_gpu")
-                    .width(160.0)
+                    .width(fw)
                     .selected_text(draft.gpu_priority.map(|g| format!("{g:?}")).unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.gpu_priority, None, "None");
@@ -4832,9 +4958,9 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "GPU preference", |ui| {
+            modal_field(ui, "GPU preference", |ui| {
                 egui::ComboBox::from_id_salt("re_gpupref")
-                    .width(205.0)
+                    .width(fw)
                     .selected_text(draft.gpu_preference.map(|g| g.label()).unwrap_or("None"))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.gpu_preference, None, "None");
@@ -4847,14 +4973,14 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            form_row(ui, "Background timers", |ui| {
+            modal_field(ui, "Background timers", |ui| {
                 let label = match draft.keep_precise_timers {
                     None => "Unchanged (Windows default)",
                     Some(true) => "Keep precise (ignore throttling)",
                     Some(false) => "Allow Windows timer throttling",
                 };
                 egui::ComboBox::from_id_salt("re_timers")
-                    .width(220.0)
+                    .width(fw)
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.keep_precise_timers, None, "Unchanged (Windows default)");
@@ -4863,10 +4989,10 @@ impl ThreadLodgeApp {
                     });
             });
 
-            ui.add_space(6.0);
-            section_title(ui, "Automation & Flags");
+            ui.add_space(10.0);
+            section_title(ui, "Automation, Caps & Flags");
             ui.add_space(4.0);
-            form_row(ui, "Power plan", |ui| {
+            modal_field(ui, "Power plan", |ui| {
                 let cur_label = draft
                     .power_plan_guid
                     .as_deref()
@@ -4874,7 +5000,7 @@ impl ThreadLodgeApp {
                     .or_else(|| draft.power_plan_guid.clone())
                     .unwrap_or_else(|| "None".into());
                 egui::ComboBox::from_id_salt("re_plan")
-                    .width(220.0)
+                    .width(fw)
                     .selected_text(cur_label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut draft.power_plan_guid, None, "None");
@@ -4883,98 +5009,125 @@ impl ThreadLodgeApp {
                         }
                     });
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
-                fluent_toggle(ui, &mut draft.efficiency_mode, "EcoQoS");
-                fluent_toggle(ui, &mut draft.inherit_children, "Inherit children");
-                fluent_toggle(ui, &mut draft.keep_awake, "Keep awake");
-                fluent_toggle(ui, &mut draft.pinned, "Pinned (no trim)");
-                fluent_toggle(ui, &mut draft.instance_balancer, "Instance balancer");
-                fluent_toggle(ui, &mut draft.watchdog, "Watchdog");
-                fluent_toggle(ui, &mut draft.disallowed, "Disallowed (terminate)");
-                fluent_toggle(ui, &mut draft.group_extender, "Group extender (>64T)");
-                fluent_toggle(ui, &mut draft.ifeo_persist, "IFEO persist (Admin)");
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Max instances").font(font_regular(11.5)).color(TEXT_SECONDARY));
+                    fluent_text_input(ui, &mut draft.max_instances, "e.g. 6", half);
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Group RAM (MB)").font(font_regular(11.5)).color(TEXT_SECONDARY));
+                    fluent_text_input(ui, &mut draft.group_mem_limit_mb, "e.g. 6144", half);
+                });
             });
             ui.add_space(4.0);
-            form_row(ui, "Max instances / Group MB", |ui| {
-                fluent_text_input(ui, &mut draft.max_instances, "e.g. 6", 76.0);
-                fluent_text_input(ui, &mut draft.group_mem_limit_mb, "RAM MB", 96.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Overflow CPU").font(font_regular(11.5)).color(TEXT_SECONDARY));
+                    egui::ComboBox::from_id_salt("re_ov_prio")
+                        .width(half)
+                        .selected_text(draft.overflow_priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "Idle (def)".into()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.overflow_priority, None, "Idle (default)");
+                            for p in [PriorityClass::Idle, PriorityClass::BelowNormal, PriorityClass::Normal] {
+                                ui.selectable_value(&mut draft.overflow_priority, Some(p), format!("{p:?}"));
+                            }
+                        });
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Overflow I/O").font(font_regular(11.5)).color(TEXT_SECONDARY));
+                    egui::ComboBox::from_id_salt("re_ov_io")
+                        .width(half)
+                        .selected_text(draft.overflow_io_priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "VeryLow".into()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.overflow_io_priority, None, "VeryLow (default)");
+                            for io in [IoPriority::VeryLow, IoPriority::Low, IoPriority::Normal] {
+                                ui.selectable_value(&mut draft.overflow_io_priority, Some(io), format!("{io:?}"));
+                            }
+                        });
+                });
             });
-            form_row(ui, "Overflow CPU / I/O", |ui| {
-                egui::ComboBox::from_id_salt("re_ov_prio")
-                    .width(110.0)
-                    .selected_text(draft.overflow_priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "Idle (def)".into()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.overflow_priority, None, "Idle (default)");
-                        for p in [PriorityClass::Idle, PriorityClass::BelowNormal, PriorityClass::Normal] {
-                            ui.selectable_value(&mut draft.overflow_priority, Some(p), format!("{p:?}"));
-                        }
-                    });
-                egui::ComboBox::from_id_salt("re_ov_io")
-                    .width(110.0)
-                    .selected_text(draft.overflow_io_priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "VeryLow (def)".into()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.overflow_io_priority, None, "VeryLow (default)");
-                        for io in [IoPriority::VeryLow, IoPriority::Low, IoPriority::Normal] {
-                            ui.selectable_value(&mut draft.overflow_io_priority, Some(io), format!("{io:?}"));
-                        }
-                    });
-            });
-            form_row(ui, "Leak alert MB / secs", |ui| {
-                fluent_text_input(ui, &mut draft.leak_alert_mb, "e.g. 4096", 96.0);
-                fluent_text_input(ui, &mut draft.leak_duration_secs, "secs", 76.0);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Leak alert (MB)").font(font_regular(11.5)).color(TEXT_SECONDARY));
+                    fluent_text_input(ui, &mut draft.leak_alert_mb, "e.g. 4096", half);
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Hold time (secs)").font(font_regular(11.5)).color(TEXT_SECONDARY));
+                    fluent_text_input(ui, &mut draft.leak_duration_secs, "e.g. 60", half);
+                });
             });
             if draft.watchdog {
                 ui.add_space(4.0);
-                form_row(ui, "Watchdog args", |ui| {
-                    fluent_text_input(ui, &mut draft.watchdog_args, "Optional launch arguments", 220.0);
+                modal_field(ui, "Watchdog args", |ui| {
+                    fluent_text_input(ui, &mut draft.watchdog_args, "Optional launch arguments", fw);
                 });
             }
             ui.add_space(4.0);
-            form_row(ui, "Description", |ui| {
-                fluent_text_input(ui, &mut draft.description, "Optional notes", 220.0);
+            modal_field(ui, "Description", |ui| {
+                fluent_text_input(ui, &mut draft.description, "Optional notes", fw);
             });
         };
 
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(win_w, max_h + 90.0))
-            .open(&mut keep_open)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("rule_editor_scroll")
-                    .max_height(max_h)
-                    .show(ui, |ui| {
-                        if two_col {
-                            ui.columns(2, |cols| {
-                                draw_identity_cpu(&mut cols[0], &mut draft);
-                                draw_io_flags(&mut cols[1], &mut draft);
-                            });
-                        } else {
-                            draw_identity_cpu(ui, &mut draft);
-                            ui.add_space(8.0);
-                            draw_io_flags(ui, &mut draft);
-                        }
+        let keep_open = fluent_modal(
+            ctx,
+            "rule_editor_modal",
+            &title,
+            780.0,
+            640.0,
+            |ui, inner_w| {
+                if inner_w >= 620.0 {
+                    let gap = 24.0_f32;
+                    let col_w = ((inner_w - gap) * 0.5).floor();
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_max_width(col_w);
+                            draw_identity_cpu(ui, &mut draft, col_w);
+                        });
+                        ui.add_space(gap);
+                        ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_max_width(col_w);
+                            draw_io_flags(ui, &mut draft, col_w);
+                        });
                     });
-
-                ui.add_space(8.0);
-                if let Some(ref err) = self.rule_draft_err {
-                    ui.label(RichText::new(err).color(STATUS_RED).font(font_regular(12.5)));
-                    ui.add_space(4.0);
+                } else {
+                    draw_identity_cpu(ui, &mut draft, inner_w);
+                    ui.add_space(10.0);
+                    draw_io_flags(ui, &mut draft, inner_w);
                 }
+
+                ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_btn(ui, "Save Rule") {
-                        save_clicked = true;
-                    }
-                    if secondary_btn(ui, "Cancel") {
-                        cancel_clicked = true;
-                    }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(16.0, 8.0);
+                    fluent_toggle(ui, &mut draft.efficiency_mode, "EcoQoS");
+                    fluent_toggle(ui, &mut draft.inherit_children, "Inherit children");
+                    fluent_toggle(ui, &mut draft.keep_awake, "Keep awake");
+                    fluent_toggle(ui, &mut draft.pinned, "Pinned (no trim)");
+                    fluent_toggle(ui, &mut draft.instance_balancer, "Instance balancer");
+                    fluent_toggle(ui, &mut draft.watchdog, "Watchdog");
+                    fluent_toggle(ui, &mut draft.disallowed, "Disallowed (terminate)");
+                    fluent_toggle(ui, &mut draft.group_extender, "Group extender (>64T)");
+                    fluent_toggle(ui, &mut draft.ifeo_persist, "IFEO persist (Admin)");
                 });
-            });
+                if let Some(ref err) = err_msg {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err).color(STATUS_RED).font(font_regular(12.5)));
+                }
+            },
+            |ui| {
+                if primary_btn(ui, "Save Rule") {
+                    save_clicked = true;
+                }
+                if secondary_btn(ui, "Cancel") {
+                    cancel_clicked = true;
+                }
+            },
+        );
 
         if save_clicked {
             let existing = draft
@@ -6268,7 +6421,7 @@ impl ThreadLodgeApp {
                                 }
                             });
                         if secondary_btn(ui, "Test Notification") {
-                            self.status_line = "Test notification sent (ThreadLodge v0.6.0)".into();
+                            self.status_line = format!("Test notification sent (ThreadLodge v{})", env!("CARGO_PKG_VERSION"));
                         }
                     });
                     ui.add_space(4.0);

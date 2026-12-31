@@ -175,7 +175,7 @@ pub(crate) fn draw_perf_thrash_and_dpc(
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("⚠ MEMORY / DISK THRASHING DETECTED")
+                        RichText::new("[!] MEMORY / DISK THRASHING DETECTED")
                             .strong()
                             .color(Color32::from_rgb(0xFF, 0x9B, 0x93)),
                     );
@@ -316,9 +316,9 @@ pub(crate) fn draw_grouped_processes(
                 for (name, cnt, pm, ws, cpu, flt, list) in summary.into_iter().take(cap_groups) {
                     let is_open = expanded.contains(&name);
                     ui.horizontal(|ui| {
-                        let arrow = if is_open { "▼" } else { "▶" };
+                        let arrow = if is_open { "v" } else { ">" };
                         if ui
-                            .button(RichText::new(format!("{arrow}  {name}  ×{cnt}")).strong())
+                            .button(RichText::new(format!("{arrow}  {name}  x{cnt}")).strong())
                             .clicked()
                         {
                             if is_open {
@@ -425,7 +425,7 @@ pub(crate) fn draw_tree_processes(
             *rendered += 1;
             ui.horizontal(|ui| {
                 ui.add_space((depth.min(8) * 14) as f32);
-                let prefix = if depth == 0 { "" } else { "└ " };
+                let prefix = if depth == 0 { "" } else { "|- " };
                 ui.label(
                     RichText::new(format!(
                         "{prefix}{} ({})  PM {:.0} MB  CPU {:.1}%",

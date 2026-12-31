@@ -321,7 +321,7 @@ fn http_get_bytes(host: &str, path: &str) -> Result<Vec<u8>> {
     }
 
     let wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() };
-    let ua = wide("ThreadLodge-Updater/0.6");
+    let ua = wide(concat!("ThreadLodge-Updater/", env!("CARGO_PKG_VERSION")));
     let session = HttpHandle(unsafe {
         WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
     });

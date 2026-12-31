@@ -9,6 +9,7 @@ mod gui;
 mod gui_extra;
 mod handles;
 mod hotkeys;
+mod icons;
 mod ifeo;
 mod inspector;
 mod interrupts;
