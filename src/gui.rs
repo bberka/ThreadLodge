@@ -1,14 +1,16 @@
 use crate::autostart;
 use crate::config::{
-    BackupEntry, Config, CpuPreset, GpuPriority, IoPriority, MemoryPriority, PresetKind,
-    PriorityClass, Rule, apply_preset, config_path, default_threadpilot_rules_path, export_backup,
-    import_threadpilot_rules, list_backups, load_config, make_rule_id, normalize_proc_name,
-    parse_cpu_sets, restore_backup, save_config,
+    BackupEntry, Config, CpuPreset, DaemonSettings, GameBoostMode, GpuPriority, IoPriority,
+    MemoryPriority, PresetKind, PriorityClass, Rule, StartPage, UpdateSpeed, apply_preset,
+    config_path, default_threadpilot_rules_path, export_backup, import_threadpilot_rules,
+    list_backups, load_config, make_rule_id, normalize_proc_name, parse_cpu_sets, restore_backup,
+    save_config,
 };
 use crate::engine::apply_pass;
 use crate::power::{PowerPlan, list_power_plans, set_active_plan};
 use crate::runtime::{RuntimeEngine, SchedulerMode};
 use crate::telemetry::{clear_usage_log, prune_usage_log, summarize_usage, telemetry_status};
+use crate::tweaks::{TweakItem, list_tweaks, open_uri, set_tweak};
 use crate::win::{
     ProcessEntry, foreground_pid, memory_status, set_process_eco_mode, set_process_priority,
     standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
@@ -76,6 +78,7 @@ enum Tab {
     Rules,
     ProBalance,
     PowerGame,
+    Tweaks,
     Telemetry,
     Backups,
     Settings,
@@ -265,6 +268,7 @@ struct ThreadLodgeApp {
     procs: Vec<ProcessEntry>,
     backups: Vec<BackupEntry>,
     power_plans: Vec<PowerPlan>,
+    tweaks: Vec<TweakItem>,
     cpu_history: VecDeque<f32>,
     mem_history: VecDeque<f32>,
     proc_filter: String,
@@ -302,6 +306,10 @@ struct ThreadLodgeApp {
     registered: bool,
     quitting: bool,
     start_minimized_pending: bool,
+    last_always_on_top: bool,
+    last_low_impact: bool,
+    pending_eco: Option<(u32, String, bool)>,
+    confirm_reset_settings: bool,
     tray: Option<TrayHandle>,
 }
 
@@ -571,6 +579,12 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, tab: Tab, color: Color32) {
                 color,
             );
             painter.rect_filled(r.shrink(2.0), CornerRadius::same(0), color);
+        }
+        Tab::Tweaks => {
+            painter.line_segment([pos2(c.x - 5.5, c.y - 3.5), pos2(c.x + 5.5, c.y - 3.5)], s);
+            painter.circle_filled(pos2(c.x - 2.0, c.y - 3.5), 2.1, color);
+            painter.line_segment([pos2(c.x - 5.5, c.y + 3.5), pos2(c.x + 5.5, c.y + 3.5)], s);
+            painter.circle_filled(pos2(c.x + 2.5, c.y + 3.5), 2.1, color);
         }
         Tab::Telemetry => {
             for (dx, h) in [(-4.5_f32, 4.0_f32), (0.0, 9.0), (4.5, 6.5)] {
@@ -1308,15 +1322,29 @@ impl ThreadLodgeApp {
         let procs = rt.snapshot_with_cpu();
         let backups = list_backups().unwrap_or_default();
         let power_plans = list_power_plans();
+        let tweaks = list_tweaks();
         let autostart_on = autostart::status().enabled;
         let registered = autostart::is_registered();
         let tray = build_tray(start_guard, &cfg);
+        let initial_tab = match cfg.settings.default_start_page {
+            StartPage::Performance => Tab::Performance,
+            StartPage::Processes => Tab::Processes,
+            StartPage::Rules => Tab::Rules,
+            StartPage::ProBalance => Tab::ProBalance,
+            StartPage::PowerGame => Tab::PowerGame,
+            StartPage::Tweaks => Tab::Tweaks,
+            StartPage::Telemetry => Tab::Telemetry,
+            StartPage::Backups => Tab::Backups,
+            StartPage::Settings => Tab::Settings,
+        };
+        let init_top = cfg.settings.always_on_top;
         Self {
-            tab: Tab::Performance,
+            tab: initial_tab,
             cfg,
             procs,
             backups,
             power_plans,
+            tweaks,
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             mem_history: VecDeque::with_capacity(HISTORY_LEN),
             proc_filter: String::new(),
@@ -1351,6 +1379,10 @@ impl ThreadLodgeApp {
             registered,
             quitting: false,
             start_minimized_pending: start_minimized,
+            last_always_on_top: !init_top,
+            last_low_impact: false,
+            pending_eco: None,
+            confirm_reset_settings: false,
             tray,
         }
     }
@@ -1468,6 +1500,8 @@ impl ThreadLodgeApp {
             self.tab = target;
             if target == Tab::PowerGame {
                 self.refresh_power_plans();
+            } else if target == Tab::Tweaks {
+                self.tweaks = list_tweaks();
             } else if target == Tab::Backups {
                 self.refresh_backups();
             }
@@ -1477,7 +1511,7 @@ impl ThreadLodgeApp {
 
 impl eframe::App for ThreadLodgeApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.rt.shutdown();
+        self.rt.shutdown(self.cfg.settings.reset_changes_on_exit);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1486,6 +1520,32 @@ impl eframe::App for ThreadLodgeApp {
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
+        }
+
+        // Sync Task Manager-style window behavior flags.
+        if self.cfg.settings.always_on_top != self.last_always_on_top {
+            self.last_always_on_top = self.cfg.settings.always_on_top;
+            let level = if self.cfg.settings.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        }
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if is_minimized && self.cfg.settings.hide_when_minimized && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        let want_low_impact = self.cfg.settings.low_impact_in_background
+            && (is_minimized || !ctx.input(|i| i.viewport().focused.unwrap_or(true)));
+        if want_low_impact != self.last_low_impact {
+            self.last_low_impact = want_low_impact;
+            let target = if want_low_impact {
+                PriorityClass::BelowNormal
+            } else {
+                PriorityClass::Normal
+            };
+            let _ = set_process_priority(std::process::id(), target);
         }
 
         if ctx.input(|i| i.viewport().close_requested())
@@ -1584,11 +1644,13 @@ impl eframe::App for ThreadLodgeApp {
             self.run_apply(false, true);
             self.last_guard_tick = Instant::now();
         } else if matches!(self.tab, Tab::Processes | Tab::Performance)
-            && self.last_proc_refresh.elapsed() >= Duration::from_secs(2)
+            && let Some(ms) = self.cfg.settings.update_speed.interval_ms()
+            && self.last_proc_refresh.elapsed() >= Duration::from_millis(ms)
         {
             self.refresh_procs();
         }
-        ctx.request_repaint_after(Duration::from_millis(1000));
+        let repaint_ms = self.cfg.settings.update_speed.interval_ms().unwrap_or(1000);
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         // Top Fluent Header
         egui::TopBottomPanel::top("top_bar")
@@ -1706,6 +1768,7 @@ impl eframe::App for ThreadLodgeApp {
                 self.nav_item(ui, Tab::Rules, "Rules");
                 self.nav_item(ui, Tab::ProBalance, "ProBalance & Trim");
                 self.nav_item(ui, Tab::PowerGame, "Power & Game");
+                self.nav_item(ui, Tab::Tweaks, "Tweaks");
                 self.nav_item(ui, Tab::Telemetry, "Usage Log");
                 self.nav_item(ui, Tab::Backups, "Backups");
                 ui.add_space(8.0);
@@ -1722,10 +1785,89 @@ impl eframe::App for ThreadLodgeApp {
                 Tab::Rules => self.ui_rules(ui),
                 Tab::ProBalance => self.ui_probalance(ui),
                 Tab::PowerGame => self.ui_power_game(ui),
+                Tab::Tweaks => self.ui_tweaks(ui),
                 Tab::Telemetry => self.ui_telemetry(ui),
                 Tab::Backups => self.ui_backups(ui),
                 Tab::Settings => self.ui_settings(ui),
             });
+
+        // Confirmation dialog for Efficiency Mode (Task Manager parity).
+        if let Some((pid, name, on)) = self.pending_eco.clone() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Efficiency Mode")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(400.0, 140.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Turn {} Efficiency mode (EcoQoS) for {name} (PID {pid})?",
+                        if on { "on" } else { "off" }
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("EcoQoS lowers priority and favors efficiency cores to save power and reduce background impact.")
+                            .font(font_regular(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_btn(ui, "Confirm") {
+                            confirm = true;
+                        }
+                        if secondary_btn(ui, "Cancel") {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                match set_process_eco_mode(pid, on) {
+                    Ok(()) => self.status_line = format!("{} EcoQoS on {name} (PID {pid})", if on { "Enabled" } else { "Disabled" }),
+                    Err(e) => self.status_line = format!("EcoQoS failed: {e}"),
+                }
+                self.pending_eco = None;
+            } else if cancel || !open {
+                self.pending_eco = None;
+            }
+        }
+
+        // Confirmation dialog for Reset All Settings.
+        if self.confirm_reset_settings {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Reset Settings")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(400.0, 130.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("Reset all app preferences, update speed, and window settings to defaults?");
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Your saved process rules and backups will be kept.").color(TEXT_SECONDARY).font(font_regular(12.0)));
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if danger_btn(ui, "Reset Settings") {
+                            confirm = true;
+                        }
+                        if secondary_btn(ui, "Cancel") {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.cfg.settings = DaemonSettings::default();
+                self.save();
+                self.status_line = "Reset settings to defaults (rules preserved)".into();
+                self.confirm_reset_settings = false;
+            } else if cancel || !open {
+                self.confirm_reset_settings = false;
+            }
+        }
     }
 }
 
@@ -2127,10 +2269,16 @@ impl ThreadLodgeApp {
                     Ok(mb) => self.status_line = format!("Trimmed {name} (PID {pid}): reclaimed {mb:.1} MB"),
                     Err(e) => self.status_line = format!("Trim failed: {e}"),
                 },
-                ProcAction::Eco(pid, name, on) => match set_process_eco_mode(pid, on) {
-                    Ok(()) => self.status_line = format!("{} EcoQoS on {name} (PID {pid})", if on { "Enabled" } else { "Disabled" }),
-                    Err(e) => self.status_line = format!("EcoQoS failed: {e}"),
-                },
+                ProcAction::Eco(pid, name, on) => {
+                    if self.cfg.settings.confirm_eco_mode {
+                        self.pending_eco = Some((pid, name, on));
+                    } else {
+                        match set_process_eco_mode(pid, on) {
+                            Ok(()) => self.status_line = format!("{} EcoQoS on {name} (PID {pid})", if on { "Enabled" } else { "Disabled" }),
+                            Err(e) => self.status_line = format!("EcoQoS failed: {e}"),
+                        }
+                    }
+                }
                 ProcAction::Priority(pid, name, p) => match set_process_priority(pid, p) {
                     Ok(()) => self.status_line = format!("Set {name} (PID {pid}) priority to {p:?}"),
                     Err(e) => self.status_line = format!("Priority failed: {e}"),
@@ -3432,36 +3580,272 @@ impl ThreadLodgeApp {
         }
     }
 
+    fn ui_tweaks(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        egui::ScrollArea::vertical()
+            .id_salt("tweaks_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width((ui.available_width() - 6.0).max(300.0));
+                ui.horizontal(|ui| {
+                    page_header(
+                        ui,
+                        "Tweaks",
+                        "Game Boost core isolation and Windows settings that affect performance",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_btn(ui, "Refresh") {
+                            self.tweaks = list_tweaks();
+                            self.status_line = "Refreshed Windows tweak states".into();
+                        }
+                    });
+                });
+
+                // Game Boost card (ThreadPilot parity, built on hybrid CPU topology)
+                fluent_card(ui, |ui| {
+                    let p_threads = self
+                        .rt
+                        .topology
+                        .sets
+                        .iter()
+                        .filter(|s| s.efficiency_class == self.rt.topology.max_efficiency_class())
+                        .count();
+                    let e_threads = self.rt.topology.sets.len().saturating_sub(p_threads);
+                    ui.horizontal(|ui| {
+                        section_title(ui, "Game Boost");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            changed |= fluent_toggle(ui, &mut self.cfg.game_mode.isolate_cores, "");
+                            ui.label(
+                                RichText::new(if self.cfg.game_mode.isolate_cores { "On" } else { "Off" })
+                                    .color(if self.cfg.game_mode.isolate_cores { STATUS_GREEN } else { TEXT_MUTED }),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "While a game runs, pins the game's CPU Sets to P-cores and moves busy background apps to E-cores. Restores everything cleanly when the game closes.",
+                        )
+                        .font(font_regular(12.5))
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    if self.rt.topology.is_hybrid {
+                        ui.label(
+                            RichText::new(format!(
+                                "Detected hybrid layout: Game on P-cores ({p_threads} CPUs), selected background apps on E-cores ({e_threads} CPUs)."
+                            ))
+                            .font(font_regular(12.0))
+                            .color(ACCENT_BLUE),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Non-hybrid CPU detected — core isolation requires P/E efficiency classes.")
+                                .font(font_regular(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mode:").font(font_semibold(12.5)).color(TEXT_SECONDARY));
+                        for mode in [GameBoostMode::Automatic, GameBoostMode::Isolation] {
+                            if ui
+                                .radio_value(&mut self.cfg.game_mode.boost_mode, mode, mode.label())
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Isolation also moves lighter secondary apps to E-cores and enables Efficiency mode (EcoQoS) while the game runs.",
+                        )
+                        .font(font_regular(11.5))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    changed |= fluent_toggle(
+                        ui,
+                        &mut self.cfg.game_mode.boost_game_priority,
+                        "Raise game priority to Above Normal",
+                    );
+                });
+
+                if changed {
+                    self.cfg.game_mode.enabled = self.cfg.game_mode.enabled || self.cfg.game_mode.isolate_cores;
+                    self.save();
+                }
+
+                ui.add_space(12.0);
+                let mut toggle_action: Option<(&'static str, bool)> = None;
+                let mut open_action: Option<&'static str> = None;
+
+                for tw in &self.tweaks {
+                    fluent_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let dot_col = match (tw.enabled, tw.writable) {
+                                (Some(true), _) => STATUS_GREEN,
+                                (Some(false), _) => TEXT_MUTED,
+                                (None, _) => STATUS_AMBER,
+                            };
+                            status_dot(ui, dot_col);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(tw.name).font(font_semibold(13.5)).color(TEXT_PRIMARY));
+                                    if tw.needs_restart {
+                                        ui.label(
+                                            RichText::new("Restart required")
+                                                .font(font_regular(11.0))
+                                                .color(STATUS_AMBER),
+                                        );
+                                    }
+                                });
+                                ui.label(RichText::new(tw.description).font(font_regular(12.0)).color(TEXT_SECONDARY));
+                                if let Some(ref note) = tw.note {
+                                    ui.label(
+                                        RichText::new(note)
+                                            .font(font_regular(11.5))
+                                            .color(if tw.needs_admin && !tw.writable { STATUS_AMBER } else { TEXT_MUTED }),
+                                    );
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if tw.writable {
+                                    let mut val = tw.enabled.unwrap_or(false);
+                                    if fluent_toggle(ui, &mut val, "") {
+                                        toggle_action = Some((tw.id, val));
+                                    }
+                                    ui.label(
+                                        RichText::new(if val { "On" } else { "Off" })
+                                            .font(font_regular(12.5))
+                                            .color(if val { STATUS_GREEN } else { TEXT_MUTED }),
+                                    );
+                                } else if let Some(uri) = tw.settings_uri {
+                                    if secondary_btn(ui, "Open settings") {
+                                        open_action = Some(uri);
+                                    }
+                                } else {
+                                    let st = match tw.enabled {
+                                        Some(true) => "On (read-only)",
+                                        Some(false) => "Off (read-only)",
+                                        None => "Unavailable",
+                                    };
+                                    ui.label(RichText::new(st).font(font_regular(12.0)).color(TEXT_MUTED));
+                                }
+                                if tw.writable && let Some(uri) = tw.settings_uri {
+                                    if secondary_btn(ui, "Open settings") {
+                                        open_action = Some(uri);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+
+                if let Some((id, on)) = toggle_action {
+                    match set_tweak(id, on) {
+                        Ok(()) => {
+                            self.tweaks = list_tweaks();
+                            self.status_line = format!("Updated tweak '{id}' -> {}", if on { "On" } else { "Off" });
+                        }
+                        Err(e) => {
+                            self.status_line = format!("Tweak error: {e}");
+                        }
+                    }
+                }
+                if let Some(uri) = open_action
+                    && let Err(e) = open_uri(uri)
+                {
+                    self.status_line = format!("Failed to open {uri}: {e}");
+                }
+            });
+    }
+
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt("set_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width((ui.available_width() - 6.0).max(300.0));
-                page_header(ui, "Settings", "Polling, tray behavior, Windows registration, and CLI automation");
+                page_header(
+                    ui,
+                    "Settings",
+                    "General preferences, window behavior, notifications, tray, startup, and updates",
+                );
 
+                // General (Task Manager parity)
                 fluent_card(ui, |ui| {
-                    section_title(ui, "Daemon & System Tray");
+                    section_title(ui, "General");
                     ui.add_space(10.0);
-                    form_row(ui, "Poll interval (ms)", |ui| {
+                    form_row(ui, "Default start page", |ui| {
+                        egui::ComboBox::from_id_salt("set_start_page")
+                            .width(190.0)
+                            .selected_text(self.cfg.settings.default_start_page.label())
+                            .show_ui(ui, |ui| {
+                                for page in [
+                                    StartPage::Performance,
+                                    StartPage::Processes,
+                                    StartPage::Rules,
+                                    StartPage::ProBalance,
+                                    StartPage::PowerGame,
+                                    StartPage::Tweaks,
+                                    StartPage::Telemetry,
+                                    StartPage::Backups,
+                                    StartPage::Settings,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.cfg.settings.default_start_page,
+                                            page,
+                                            page.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                    form_row(ui, "Real time update speed", |ui| {
+                        egui::ComboBox::from_id_salt("set_update_speed")
+                            .width(190.0)
+                            .selected_text(self.cfg.settings.update_speed.label())
+                            .show_ui(ui, |ui| {
+                                for sp in [
+                                    UpdateSpeed::High,
+                                    UpdateSpeed::Normal,
+                                    UpdateSpeed::Low,
+                                    UpdateSpeed::Paused,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.cfg.settings.update_speed,
+                                            sp,
+                                            sp.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                    form_row(ui, "Rule poll interval (ms)", |ui| {
                         if responsive_slider_u64(ui, &mut self.cfg.settings.poll_interval_ms, 500..=15000) {
                             self.dirty = true;
                         }
                     });
-                    ui.add_space(6.0);
-                    if fluent_toggle(ui, &mut self.cfg.settings.skip_denylist, "Skip short-lived CLI denylist") {
-                        self.dirty = true;
-                    }
-                    ui.add_space(4.0);
-                    if fluent_toggle(ui, &mut self.cfg.settings.minimize_to_tray_on_close, "Minimize to system tray on close") {
-                        self.dirty = true;
-                    }
-                    ui.add_space(4.0);
-                    if fluent_toggle(ui, &mut self.cfg.settings.start_minimized, "Start minimized to system tray") {
-                        self.dirty = true;
-                    }
-                    ui.add_space(4.0);
-                    if fluent_toggle(ui, &mut self.autostart_on, "Start ThreadLodge on Windows sign-in (with tray)") {
+                });
+
+                ui.add_space(12.0);
+                // Window Management & Basic Preferences (Task Manager + ThreadPilot parity)
+                fluent_card(ui, |ui| {
+                    section_title(ui, "Window, Tray & Startup");
+                    ui.add_space(10.0);
+                    if fluent_toggle(ui, &mut self.autostart_on, "Start ThreadLodge with Windows (minimized to tray)") {
                         let res = if self.autostart_on { autostart::install(None) } else { autostart::remove() };
                         match res {
                             Ok(s) => {
@@ -3473,6 +3857,50 @@ impl ThreadLodgeApp {
                                 self.status_line = format!("Autostart error: {e}");
                             }
                         }
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.always_on_top, "Always on top") {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.hide_when_minimized, "Hide when minimized (send to tray)") {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.minimize_to_tray_on_close, "Minimize to system tray on close") {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.start_minimized, "Start minimized to system tray") {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(
+                        ui,
+                        &mut self.cfg.settings.low_impact_in_background,
+                        "Low impact mode in background (lower own priority when minimized)",
+                    ) {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(
+                        ui,
+                        &mut self.cfg.settings.reset_changes_on_exit,
+                        "Reset process changes on exit (restore ProBalance & Game Boost)",
+                    ) {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(
+                        ui,
+                        &mut self.cfg.settings.confirm_eco_mode,
+                        "Ask me before applying Efficiency mode",
+                    ) {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.skip_denylist, "Skip short-lived CLI denylist") {
+                        self.dirty = true;
                     }
                     ui.add_space(12.0);
                     ui.separator();
@@ -3486,7 +3914,74 @@ impl ThreadLodgeApp {
                     ) {
                         self.dirty = true;
                     }
-                    ui.add_space(12.0);
+                });
+
+                ui.add_space(12.0);
+                // Notifications & History (ThreadPilot parity)
+                fluent_card(ui, |ui| {
+                    section_title(ui, "Notifications & History");
+                    ui.add_space(10.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.notify_enabled, "Enable notifications") {
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(
+                        ui,
+                        &mut self.cfg.settings.notify_silent_in_game,
+                        "During Game Boost, silence notifications",
+                    ) {
+                        self.dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 6.0);
+                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_power_plan, "Power plan changes").changed();
+                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_monitoring, "Process monitoring events").changed();
+                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_errors, "Error notifications").changed();
+                        self.dirty |= ui.checkbox(&mut self.cfg.settings.notify_game_mode, "Game Boost notifications").changed();
+                    });
+                    ui.add_space(8.0);
+                    if secondary_btn(ui, "Open Windows notification settings") {
+                        let _ = open_uri("ms-settings:notifications");
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    if fluent_toggle(ui, &mut self.cfg.settings.enable_event_history, "Enable event history") {
+                        self.dirty = true;
+                    }
+                    let mut max_hist = self.cfg.settings.max_event_history as u32;
+                    form_row(ui, "Max history items", |ui| {
+                        if responsive_slider_u32(ui, &mut max_hist, 50..=500) {
+                            self.cfg.settings.max_event_history = max_hist as usize;
+                            self.dirty = true;
+                        }
+                    });
+                    if fluent_toggle(ui, &mut self.cfg.settings.debug_logging, "Enable debug logging") {
+                        self.dirty = true;
+                    }
+                });
+
+                ui.add_space(12.0);
+                // Windows Registration, Updates & Reset
+                fluent_card(ui, |ui| {
+                    section_title(ui, "Updates, Registration & About");
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("ThreadLodge v{}", env!("CARGO_PKG_VERSION")))
+                                .font(font_semibold(13.5))
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(8.0);
+                        if secondary_btn(ui, "Check for Updates") {
+                            let _ = open_uri("https://github.com/bberka/ThreadLodge/releases");
+                        }
+                        if secondary_btn(ui, "Report an Issue") {
+                            let _ = open_uri("https://github.com/bberka/ThreadLodge/issues");
+                        }
+                    });
+                    ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
@@ -3517,12 +4012,17 @@ impl ThreadLodgeApp {
                             }
                         }
                     });
-                    if self.dirty {
-                        ui.add_space(12.0);
-                        if primary_btn(ui, "Save Settings") {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if danger_btn(ui, "Reset all settings to default") {
+                            self.confirm_reset_settings = true;
+                        }
+                        if self.dirty && primary_btn(ui, "Save Settings") {
                             self.save();
                         }
-                    }
+                    });
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("Config: {}", config_path().display())).font(font_regular(11.5)).color(TEXT_MUTED));
                 });
@@ -3531,7 +4031,7 @@ impl ThreadLodgeApp {
                 fluent_card(ui, |ui| {
                     section_title(ui, "CLI Automation (for AI agents)");
                     ui.add_space(4.0);
-                    ui.code("threadlodge --json status\nthreadlodge --json ps --sort cpu --top 15\nthreadlodge --json usage summary --hours 6\nthreadlodge --json apply --dry-run");
+                    ui.code("threadlodge --json status\nthreadlodge --json diag\nthreadlodge --json ps --sort cpu --top 15\nthreadlodge --json usage summary --hours 6\nthreadlodge --json apply --dry-run");
                 });
             });
     }

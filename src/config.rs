@@ -595,6 +595,84 @@ impl Default for SmartTrimSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartPage {
+    #[default]
+    Performance,
+    Processes,
+    Rules,
+    ProBalance,
+    PowerGame,
+    Tweaks,
+    Telemetry,
+    Backups,
+    Settings,
+}
+
+impl StartPage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Performance => "Performance",
+            Self::Processes => "Processes",
+            Self::Rules => "Rules",
+            Self::ProBalance => "ProBalance & Trim",
+            Self::PowerGame => "Power & Game",
+            Self::Tweaks => "Tweaks",
+            Self::Telemetry => "Usage Log",
+            Self::Backups => "Backups",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSpeed {
+    High,
+    #[default]
+    Normal,
+    Low,
+    Paused,
+}
+
+impl UpdateSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "High (0.5s)",
+            Self::Normal => "Normal (1s)",
+            Self::Low => "Low (2s)",
+            Self::Paused => "Paused",
+        }
+    }
+
+    pub fn interval_ms(self) -> Option<u64> {
+        match self {
+            Self::High => Some(500),
+            Self::Normal => Some(1000),
+            Self::Low => Some(2000),
+            Self::Paused => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GameBoostMode {
+    #[default]
+    Automatic,
+    Isolation,
+}
+
+impl GameBoostMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Isolation => "Isolation",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameModeSettings {
     #[serde(default)]
@@ -615,6 +693,10 @@ pub struct GameModeSettings {
     pub boost_game_priority: bool,
     #[serde(default)]
     pub throttle_background: bool,
+    #[serde(default)]
+    pub isolate_cores: bool,
+    #[serde(default)]
+    pub boost_mode: GameBoostMode,
 }
 
 impl Default for GameModeSettings {
@@ -629,6 +711,8 @@ impl Default for GameModeSettings {
             prevent_sleep: true,
             boost_game_priority: true,
             throttle_background: false,
+            isolate_cores: false,
+            boost_mode: GameBoostMode::Automatic,
         }
     }
 }
@@ -712,6 +796,42 @@ pub struct DaemonSettings {
     pub start_minimized: bool,
     #[serde(default)]
     pub keep_awake: bool,
+    #[serde(default)]
+    pub default_start_page: StartPage,
+    #[serde(default)]
+    pub update_speed: UpdateSpeed,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub hide_when_minimized: bool,
+    #[serde(default = "default_true")]
+    pub low_impact_in_background: bool,
+    #[serde(default = "default_true")]
+    pub reset_changes_on_exit: bool,
+    #[serde(default)]
+    pub confirm_eco_mode: bool,
+    #[serde(default = "default_true")]
+    pub enable_event_history: bool,
+    #[serde(default = "default_max_event_history")]
+    pub max_event_history: usize,
+    #[serde(default)]
+    pub debug_logging: bool,
+    #[serde(default)]
+    pub notify_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_power_plan: bool,
+    #[serde(default = "default_true")]
+    pub notify_monitoring: bool,
+    #[serde(default = "default_true")]
+    pub notify_errors: bool,
+    #[serde(default = "default_true")]
+    pub notify_game_mode: bool,
+    #[serde(default)]
+    pub notify_silent_in_game: bool,
+}
+
+fn default_max_event_history() -> usize {
+    500
 }
 
 fn default_poll_ms() -> u64 {
@@ -743,6 +863,22 @@ impl Default for DaemonSettings {
             minimize_to_tray_on_close: true,
             start_minimized: false,
             keep_awake: false,
+            default_start_page: StartPage::Performance,
+            update_speed: UpdateSpeed::Normal,
+            always_on_top: false,
+            hide_when_minimized: false,
+            low_impact_in_background: true,
+            reset_changes_on_exit: true,
+            confirm_eco_mode: false,
+            enable_event_history: true,
+            max_event_history: default_max_event_history(),
+            debug_logging: false,
+            notify_enabled: false,
+            notify_power_plan: true,
+            notify_monitoring: true,
+            notify_errors: true,
+            notify_game_mode: true,
+            notify_silent_in_game: false,
         }
     }
 }

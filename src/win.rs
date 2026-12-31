@@ -1184,6 +1184,7 @@ mod imp {
     pub fn set_process_priority_boost_disabled(_pid: u32, _d: bool) -> Result<()> { bail!("not_windows") }
     pub fn set_process_memory_priority(_pid: u32, _mem: MemoryPriority) -> Result<()> { bail!("not_windows") }
     pub fn trim_working_set(_pid: u32) -> Result<f64> { bail!("not_windows") }
+    pub fn set_process_cpu_set_ids(_pid: u32, _ids: &[u32]) -> Result<u32> { bail!("not_windows") }
     pub fn prune_job_handles(_live: &std::collections::HashSet<(u32, u64)>) {}
     pub fn apply_rule_to_process(proc_entry: &ProcessEntry, rule: &Rule, _dry_run: bool) -> ApplyOutcome {
         ApplyOutcome {
@@ -1200,7 +1201,7 @@ mod imp {
 pub use imp::{
     apply_rule_to_process, detect_session_state, foreground_pid, get_process_priority,
     idle_duration_secs, list_processes, memory_status, prune_job_handles, set_keep_awake,
-    set_process_affinity,
+    set_process_affinity, set_process_cpu_set_ids,
     set_process_eco_mode, set_process_io_priority, set_process_memory_priority,
     set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
     standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,

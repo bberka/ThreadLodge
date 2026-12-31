@@ -1,4 +1,6 @@
-use crate::config::{Config, IoPriority, PriorityClass, app_data_dir, normalize_proc_name};
+use crate::config::{
+    Config, CpuPreset, GameBoostMode, IoPriority, PriorityClass, app_data_dir, normalize_proc_name,
+};
 use crate::engine::{PidCache, apply_pass_with_procs};
 use crate::power::{get_active_plan_guid, set_active_plan};
 use crate::telemetry::TelemetryLogger;
@@ -6,9 +8,9 @@ use crate::topology::CpuTopology;
 use crate::win::{
     ProcessEntry, SessionState, detect_session_state, foreground_pid, get_process_priority,
     idle_duration_secs, list_processes, memory_status, prune_job_handles, set_keep_awake,
-    set_process_affinity,
-    set_process_eco_mode, set_process_io_priority, set_process_page_priority,
-    set_process_priority, set_process_priority_boost_disabled, system_stats, trim_working_set,
+    set_process_affinity, set_process_cpu_set_ids, set_process_eco_mode, set_process_io_priority,
+    set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
+    system_stats, trim_working_set,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -143,12 +145,30 @@ pub struct ProBalanceState {
     boosted_fg: Option<BoostedFg>,
     pub mode: Option<SchedulerMode>,
     pub events: VecDeque<ProBalanceEvent>,
+    history_enabled: bool,
+    max_events: usize,
 }
 
 impl ProBalanceState {
+    pub fn configure_history(&mut self, enabled: bool, max_items: usize) {
+        self.history_enabled = enabled;
+        self.max_events = max_items.clamp(10, MAX_PB_EVENTS);
+        if !enabled {
+            self.events.clear();
+        } else {
+            while self.events.len() > self.max_events {
+                self.events.pop_back();
+            }
+        }
+    }
+
     pub fn push_event(&mut self, ev: ProBalanceEvent) {
+        let cap = if self.max_events == 0 { MAX_PB_EVENTS } else { self.max_events };
+        if self.max_events != 0 && !self.history_enabled {
+            return;
+        }
         self.events.push_front(ev);
-        while self.events.len() > MAX_PB_EVENTS {
+        while self.events.len() > cap {
             self.events.pop_back();
         }
     }
@@ -588,15 +608,31 @@ pub struct GameModeState {
     pub active_game: Option<String>,
     prev_power_plan: Option<String>,
     fullscreen_streak: u32,
+    isolated_game_pids: HashMap<u32, u64>,
+    isolated_bg_pids: HashMap<u32, (u64, bool)>,
 }
 
 impl GameModeState {
+    pub fn restore_isolation(&mut self) {
+        for pid in self.isolated_game_pids.keys() {
+            let _ = set_process_cpu_set_ids(*pid, &[]);
+        }
+        self.isolated_game_pids.clear();
+        for (pid, (_, did_eco)) in self.isolated_bg_pids.drain() {
+            let _ = set_process_cpu_set_ids(pid, &[]);
+            if did_eco {
+                let _ = set_process_eco_mode(pid, false);
+            }
+        }
+    }
+
     pub fn tick(
         &mut self,
         cfg: &Config,
         procs: &[ProcessEntry],
         fg_pid: Option<u32>,
         session_state: SessionState,
+        topology: &CpuTopology,
         events: &mut ProBalanceState,
     ) {
         let gm = &cfg.game_mode;
@@ -662,6 +698,7 @@ impl GameModeState {
         } else if !want_active && self.active {
             self.active = false;
             let game_name = self.active_game.take().unwrap_or_default();
+            self.restore_isolation();
             if let Some(prev) = self.prev_power_plan.take() {
                 let _ = set_active_plan(&prev);
             }
@@ -674,8 +711,56 @@ impl GameModeState {
                 pid: 0,
                 process_name: game_name,
                 cpu_pct: 0.0,
-                detail: "Game Mode deactivated (restored plan)".into(),
+                detail: "Game Mode deactivated (restored plan & CPU sets)".into(),
             });
+        }
+
+        // Hybrid Game Boost core isolation: game on P-cores, background hogs on E-cores.
+        if self.active && gm.isolate_cores && topology.is_hybrid {
+            let (p_ids, _, _) = topology.resolve_preset(CpuPreset::PCores);
+            let (e_ids, _, _) = topology.resolve_preset(CpuPreset::ECores);
+            if !p_ids.is_empty() && !e_ids.is_empty() {
+                let self_pid = std::process::id();
+                let game_pid = target_game.map(|g| g.pid);
+                if let Some(game) = target_game
+                    && self.isolated_game_pids.get(&game.pid) != Some(&game.creation_time_100ns)
+                {
+                    let _ = set_process_cpu_set_ids(game.pid, &p_ids);
+                    self.isolated_game_pids.insert(game.pid, game.creation_time_100ns);
+                }
+                let exclusions: HashSet<String> = cfg
+                    .probalance
+                    .exclusions
+                    .iter()
+                    .map(|s| normalize_proc_name(s))
+                    .collect();
+                let cpu_gate = if gm.boost_mode == GameBoostMode::Isolation {
+                    1.0
+                } else {
+                    4.0
+                };
+                for p in procs {
+                    if p.pid <= 4 || p.pid == self_pid || Some(p.pid) == game_pid {
+                        continue;
+                    }
+                    if exclusions.contains(&p.normalized_name) {
+                        continue;
+                    }
+                    if p.cpu_pct < cpu_gate {
+                        continue;
+                    }
+                    if self.isolated_bg_pids.get(&p.pid).map(|x| x.0) != Some(p.creation_time_100ns)
+                        && set_process_cpu_set_ids(p.pid, &e_ids).is_ok()
+                    {
+                        let did_eco = gm.boost_mode == GameBoostMode::Isolation
+                            && set_process_eco_mode(p.pid, true).is_ok();
+                        self.isolated_bg_pids
+                            .insert(p.pid, (p.creation_time_100ns, did_eco));
+                    }
+                }
+            }
+        } else if !self.isolated_game_pids.is_empty() || !self.isolated_bg_pids.is_empty() {
+            self.restore_isolation();
         }
     }
 }
@@ -1010,8 +1095,12 @@ impl RuntimeEngine {
         let report = apply_pass_with_procs(cfg, &procs, false, Some(&mut self.cache));
         let before_events = self.probalance.events.len();
 
+        self.probalance.configure_history(
+            cfg.settings.enable_event_history,
+            cfg.settings.max_event_history,
+        );
         self.game_mode
-            .tick(cfg, &procs, fg, session_state, &mut self.probalance);
+            .tick(cfg, &procs, fg, session_state, &self.topology, &mut self.probalance);
         let idle_secs = idle_duration_secs();
         let mode = compute_scheduler_mode(
             cfg.probalance.afk_full_compute,
@@ -1061,8 +1150,11 @@ impl RuntimeEngine {
         (procs, report.applied_count, report.error_count)
     }
 
-    pub fn shutdown(&mut self) {
-        self.probalance.restore_all();
+    pub fn shutdown(&mut self, reset_changes: bool) {
+        if reset_changes {
+            self.probalance.restore_all();
+            self.game_mode.restore_isolation();
+        }
         if self.last_keep_awake {
             set_keep_awake(false, false);
             self.last_keep_awake = false;

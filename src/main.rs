@@ -8,6 +8,7 @@ mod power;
 mod runtime;
 mod telemetry;
 mod topology;
+mod tweaks;
 mod win;
 
 use anyhow::{Result, bail};
@@ -622,7 +623,7 @@ fn main() -> Result<()> {
                 }
                 thread::sleep(poll);
             }
-            rt.shutdown();
+            rt.shutdown(cfg.settings.reset_changes_on_exit);
         }
         Commands::Backup { action } => match action {
             BackupAction::Export { label } => {
