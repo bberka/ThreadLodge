@@ -1,4 +1,4 @@
-use crate::config::{Config, Rule, log_path, normalize_proc_name};
+use crate::config::{Config, Rule, log_path, normalize_proc_name, wildcard_match};
 use crate::win::{ApplyOutcome, ProcessEntry, apply_rule_to_process, list_processes};
 use chrono::Utc;
 use serde::Serialize;
@@ -44,7 +44,35 @@ pub struct ApplyReport {
     pub outcomes: Vec<ApplyOutcome>,
 }
 
-fn find_matching_rule<'a>(proc_entry: &ProcessEntry, cfg: &'a Config, deny: &HashSet<String>) -> Option<&'a Rule> {
+fn rule_matches_proc(rule: &Rule, proc_entry: &ProcessEntry, exe_lower: Option<&str>) -> bool {
+    let pattern = rule.normalized_process_name();
+    let name_hit = if pattern.contains('*') || pattern.contains('?') {
+        wildcard_match(&pattern, &proc_entry.normalized_name)
+    } else {
+        pattern == proc_entry.normalized_name
+    };
+    if !name_hit {
+        return false;
+    }
+    if let Some(rule_path) = rule.executable_path.as_deref() {
+        let Some(actual) = exe_lower else { return false };
+        let rp = rule_path.to_ascii_lowercase();
+        if rp.contains('*') || rp.contains('?') {
+            wildcard_match(&rp, actual)
+        } else {
+            actual == rp
+        }
+    } else {
+        true
+    }
+}
+
+fn find_matching_rule<'a>(
+    proc_entry: &ProcessEntry,
+    cfg: &'a Config,
+    deny: &HashSet<String>,
+    parent_map: &HashMap<u32, &'a ProcessEntry>,
+) -> Option<&'a Rule> {
     if cfg.settings.skip_denylist && deny.contains(&proc_entry.normalized_name) {
         return None;
     }
@@ -53,29 +81,64 @@ fn find_matching_rule<'a>(proc_entry: &ProcessEntry, cfg: &'a Config, deny: &Has
         .as_deref()
         .map(|s| s.to_ascii_lowercase());
 
-    // Prefer exact executable_path match over name-only match.
+    // Direct match first (prefer exact executable_path match).
     let mut name_match: Option<&'a Rule> = None;
     for rule in &cfg.rules {
         if !rule.enabled {
             continue;
         }
-        if rule.normalized_process_name() != proc_entry.normalized_name {
-            continue;
+        if rule_matches_proc(rule, proc_entry, exe_lower.as_deref()) {
+            if rule.executable_path.is_some() {
+                return Some(rule);
+            }
+            if name_match.is_none() {
+                name_match = Some(rule);
+            }
         }
-        if let Some(rule_path) = rule.executable_path.as_deref() {
-            if let Some(ref actual_path) = exe_lower
-                && actual_path == &rule_path.to_ascii_lowercase()
+    }
+    if name_match.is_some() {
+        return name_match;
+    }
+
+    // Parent-child rule inheritance (up to 4 ancestor hops) for rules with `inherit_children: true`.
+    let mut cur_ppid = proc_entry.parent_pid;
+    for _ in 0..4 {
+        let Some(parent) = parent_map.get(&cur_ppid) else {
+            break;
+        };
+        if parent.pid <= 4 || parent.pid == cur_ppid && cur_ppid == 0 {
+            break;
+        }
+        let p_exe = parent.exe_path.as_deref().map(|s| s.to_ascii_lowercase());
+        for rule in &cfg.rules {
+            if rule.enabled
+                && rule.inherit_children.unwrap_or(false)
+                && rule_matches_proc(rule, parent, p_exe.as_deref())
             {
                 return Some(rule);
             }
-        } else if name_match.is_none() {
-            name_match = Some(rule);
         }
+        if parent.parent_pid == cur_ppid {
+            break;
+        }
+        cur_ppid = parent.parent_pid;
     }
-    name_match
+    None
 }
 
-pub fn apply_pass(cfg: &Config, dry_run: bool, mut cache: Option<&mut PidCache>) -> ApplyReport {
+pub fn apply_pass(cfg: &Config, dry_run: bool, cache: Option<&mut PidCache>) -> ApplyReport {
+    let need_meta = cfg.rules.iter().any(|r| r.enabled && r.executable_path.is_some())
+        || cache.is_some();
+    let procs = list_processes(need_meta);
+    apply_pass_with_procs(cfg, &procs, dry_run, cache)
+}
+
+pub fn apply_pass_with_procs(
+    cfg: &Config,
+    procs: &[ProcessEntry],
+    dry_run: bool,
+    mut cache: Option<&mut PidCache>,
+) -> ApplyReport {
     let deny: HashSet<String> = cfg
         .settings
         .short_lived_denylist
@@ -83,10 +146,8 @@ pub fn apply_pass(cfg: &Config, dry_run: bool, mut cache: Option<&mut PidCache>)
         .map(|s| normalize_proc_name(s))
         .collect();
 
-    let need_meta = cfg.rules.iter().any(|r| r.enabled && r.executable_path.is_some())
-        || cache.is_some();
-    let procs = list_processes(need_meta);
     let scanned_processes = procs.len();
+    let parent_map: HashMap<u32, &ProcessEntry> = procs.iter().map(|p| (p.pid, p)).collect();
 
     if let Some(ref mut c) = cache {
         let live: HashMap<u32, u64> = procs
@@ -102,11 +163,11 @@ pub fn apply_pass(cfg: &Config, dry_run: bool, mut cache: Option<&mut PidCache>)
     let mut error_count = 0usize;
     let mut outcomes = Vec::new();
 
-    for p in &procs {
+    for p in procs {
         if p.pid <= 4 {
             continue;
         }
-        let Some(rule) = find_matching_rule(p, cfg, &deny) else {
+        let Some(rule) = find_matching_rule(p, cfg, &deny, &parent_map) else {
             continue;
         };
         if let Some(ref c) = cache

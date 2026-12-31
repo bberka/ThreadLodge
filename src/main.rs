@@ -1,27 +1,41 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod autostart;
 mod config;
 mod engine;
 mod gui;
-mod mcp;
+mod power;
+mod runtime;
+mod telemetry;
+mod topology;
 mod win;
 
 use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use config::{
-    IoPriority, PriorityClass, Rule, config_path, default_threadpilot_rules_path, export_backup,
+    CpuPreset, GpuPriority, IoPriority, MemoryPriority, PresetKind, PriorityClass, Rule,
+    apply_preset, config_path, default_threadpilot_rules_path, export_backup,
     import_threadpilot_rules, list_backups, load_config, make_rule_id, normalize_proc_name,
-    restore_backup, save_config,
+    parse_cpu_sets, restore_backup, save_config,
 };
-use engine::{PidCache, append_log_bounded, apply_pass};
+use engine::{append_log_bounded, apply_pass};
+use power::{list_power_plans, set_active_plan};
+use runtime::{RuntimeEngine, load_events};
 use serde_json::json;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use win::{list_processes, system_stats};
+use telemetry::{clear_usage_log, prune_usage_log, read_samples, summarize_usage, telemetry_status};
+use topology::CpuTopology;
+use win::{
+    detect_session_state, list_processes, memory_status, set_process_eco_mode,
+    set_process_memory_priority, standby_memory_info, system_stats, timer_resolution_ms,
+    trim_working_set,
+};
 
 #[derive(Parser)]
-#[command(name = "threadlodge", version, about = "Fast zero-WMI Rust process rule manager with CLI & MCP.")]
+#[command(name = "threadlodge", version, about = "Fast zero-WMI Rust process & adaptive scheduler manager.")]
 struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -38,6 +52,9 @@ enum Commands {
         /// Start with the background guard loop enabled.
         #[arg(long)]
         guard: bool,
+        /// Start minimized to the system tray.
+        #[arg(long)]
+        minimized: bool,
     },
     /// Show ThreadLodge status, memory footprint, and rule summary.
     Status,
@@ -86,8 +103,98 @@ enum Commands {
         #[arg(long)]
         replace: bool,
     },
-    /// Run stdio JSON-RPC 2.0 MCP server for AI agents.
-    Mcp,
+    /// Manage Windows power plans via powrprof (zero WMI).
+    Power {
+        #[command(subcommand)]
+        action: PowerAction,
+    },
+    /// Trim working set memory of a running process (by PID or name).
+    Trim {
+        target: String,
+    },
+    /// Toggle Efficiency Mode (EcoQoS) on a running process (by PID or name).
+    Eco {
+        target: String,
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Set memory priority on a running process (by PID or name).
+    MemPrio {
+        target: String,
+        priority: String,
+    },
+    /// Persist keep-awake (prevent system/display sleep) preference.
+    KeepAwake {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Configure or toggle Game / Performance Mode.
+    GameMode {
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        active: Option<bool>,
+    },
+    /// Configure or inspect ProBalance.
+    Probalance {
+        #[command(subcommand)]
+        action: ProbalanceAction,
+    },
+    /// Inspect, summarize, or clean the bounded usage telemetry log.
+    Usage {
+        #[command(subcommand)]
+        action: UsageAction,
+    },
+    /// Install ThreadLodge to %LOCALAPPDATA%\Programs\ThreadLodge and register in Windows.
+    Install {
+        /// Also enable sign-in autostart (minimized to tray).
+        #[arg(long)]
+        autostart: bool,
+    },
+    /// Unregister ThreadLodge from Windows (Add/Remove Programs, App Paths, Autostart).
+    Uninstall,
+    /// Show read-only hardware topology, timer resolution, memory pressure, and standby diagnostics.
+    Diag,
+    /// Apply a one-click optimization preset (linux-smooth, gaming, battery, dev).
+    Preset {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsageAction {
+    Status,
+    Tail {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Summary {
+        #[arg(long, default_value_t = 6)]
+        hours: u64,
+        #[arg(long, default_value_t = 8)]
+        top: usize,
+    },
+    Clean {
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PowerAction {
+    List,
+    Set { target: String },
+}
+
+#[derive(Subcommand)]
+enum ProbalanceAction {
+    Status,
+    Enable,
+    Disable,
+    Events {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -107,9 +214,39 @@ enum RulesAction {
         #[arg(long)]
         affinity: Option<String>,
         #[arg(long)]
+        cpu_sets: Option<String>,
+        #[arg(long)]
+        cpu_preset: Option<String>,
+        #[arg(long)]
+        cpu_cap: Option<u32>,
+        #[arg(long)]
+        ideal_processor: Option<u32>,
+        #[arg(long)]
         io_priority: Option<String>,
         #[arg(long)]
+        memory_priority: Option<String>,
+        #[arg(long)]
+        page_priority: Option<u32>,
+        #[arg(long)]
+        gpu_priority: Option<String>,
+        #[arg(long)]
         eco: Option<bool>,
+        #[arg(long)]
+        power_plan: Option<String>,
+        #[arg(long)]
+        instance_balancer: Option<bool>,
+        #[arg(long)]
+        inherit_children: Option<bool>,
+        #[arg(long)]
+        keep_awake: Option<bool>,
+        #[arg(long)]
+        pinned: Option<bool>,
+        #[arg(long)]
+        watchdog: Option<bool>,
+        #[arg(long)]
+        watchdog_args: Option<String>,
+        #[arg(long)]
+        disallowed: Option<bool>,
         #[arg(long)]
         description: Option<String>,
     },
@@ -155,11 +292,41 @@ fn parse_mask(s: &str) -> Result<u64> {
     }
 }
 
+#[cfg(windows)]
+fn maybe_attach_parent_console() {
+    let first_arg = std::env::args().nth(1);
+    if matches!(first_arg.as_deref(), None | Some("gui")) {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+    }
+    let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    // Only attach if stdout isn't already redirected to a pipe/file.
+    if out == 0 || out == -1 {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    maybe_attach_parent_console();
+
     let cli = Cli::parse();
 
-    match cli.command.unwrap_or(Commands::Gui { guard: true }) {
-        Commands::Gui { guard } => gui::run_gui(guard)?,
+    match cli.command.unwrap_or(Commands::Gui {
+        guard: true,
+        minimized: false,
+    }) {
+        Commands::Gui { guard, minimized } => {
+            let cfg = load_config().unwrap_or_default();
+            gui::run_gui(guard, minimized || cfg.settings.start_minimized)?;
+        }
         Commands::Status => {
             let cfg = load_config()?;
             let stats = system_stats();
@@ -274,8 +441,23 @@ fn main() -> Result<()> {
                 name,
                 priority,
                 affinity,
+                cpu_sets,
+                cpu_preset,
+                cpu_cap,
+                ideal_processor,
                 io_priority,
+                memory_priority,
+                page_priority,
+                gpu_priority,
                 eco,
+                power_plan,
+                instance_balancer,
+                inherit_children,
+                keep_awake,
+                pinned,
+                watchdog,
+                watchdog_args,
+                disallowed,
                 description,
             } => {
                 let norm = normalize_proc_name(&process_name);
@@ -288,8 +470,24 @@ fn main() -> Result<()> {
                     Some(s) => Some(parse_mask(&s)?),
                     None => None,
                 };
+                let sets = match cpu_sets {
+                    Some(s) => Some(parse_cpu_sets(&s)?),
+                    None => None,
+                };
+                let preset = match cpu_preset {
+                    Some(s) => Some(CpuPreset::parse_loose(&s)?),
+                    None => None,
+                };
                 let io = match io_priority {
                     Some(s) => Some(IoPriority::parse_loose(&s)?),
+                    None => None,
+                };
+                let mem = match memory_priority {
+                    Some(s) => Some(MemoryPriority::parse_loose(&s)?),
+                    None => None,
+                };
+                let gpu = match gpu_priority {
+                    Some(s) => Some(GpuPriority::parse_loose(&s)?),
                     None => None,
                 };
                 let rule = Rule {
@@ -300,9 +498,23 @@ fn main() -> Result<()> {
                     enabled: true,
                     priority: prio,
                     affinity_mask: aff,
+                    cpu_sets: sets,
+                    cpu_preset: preset,
+                    cpu_cap_pct: cpu_cap,
+                    ideal_processor,
                     io_priority: io,
-                    memory_priority: None,
+                    memory_priority: mem,
+                    page_priority,
+                    gpu_priority: gpu,
                     efficiency_mode: eco,
+                    power_plan_guid: power_plan,
+                    instance_balancer,
+                    inherit_children,
+                    keep_awake,
+                    pinned,
+                    watchdog,
+                    watchdog_args,
+                    disallowed,
                     description,
                     updated_at: Utc::now(),
                 };
@@ -374,34 +586,43 @@ fn main() -> Result<()> {
         Commands::Daemon { interval_ms, once } => {
             let cfg = load_config()?;
             let poll = Duration::from_millis(interval_ms.unwrap_or(cfg.settings.poll_interval_ms));
-            let mut cache = PidCache::default();
+            let mut rt = RuntimeEngine::default();
             append_log_bounded(
                 cfg.settings.max_log_bytes,
                 &format!("daemon start (poll={}ms, rules={})", poll.as_millis(), cfg.rules.len()),
             );
             loop {
                 let cfg = load_config()?;
-                let report = apply_pass(&cfg, false, Some(&mut cache));
-                if report.applied_count > 0 || report.error_count > 0 {
+                let (_procs, applied_count, error_count) = rt.tick(&cfg);
+                if applied_count > 0 || error_count > 0 {
                     append_log_bounded(
                         cfg.settings.max_log_bytes,
                         &format!(
-                            "pass applied={} skipped={} errors={} cached={}",
-                            report.applied_count,
-                            report.skipped_count,
-                            report.error_count,
-                            cache.len()
+                            "pass applied={} errors={} cached={} restrained={}",
+                            applied_count,
+                            error_count,
+                            rt.cache.len(),
+                            rt.probalance.restrained_list().len()
                         ),
                     );
                 }
                 if once {
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&report)?);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "applied": applied_count,
+                                "errors": error_count,
+                                "restrained": rt.probalance.restrained_list().len(),
+                                "game_mode_active": rt.game_mode.active
+                            }))?
+                        );
                     }
                     break;
                 }
                 thread::sleep(poll);
             }
+            rt.shutdown();
         }
         Commands::Backup { action } => match action {
             BackupAction::Export { label } => {
@@ -475,10 +696,336 @@ fn main() -> Result<()> {
                 println!("Pre-import backup: {}", summary.backup_created);
             }
         }
-        Commands::Mcp => mcp::run_stdio_server()?,
+        Commands::Power { action } => match action {
+            PowerAction::List => {
+                let plans = list_power_plans();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&plans)?);
+                } else {
+                    for p in plans {
+                        println!(
+                            "{} {}  {}",
+                            if p.active { "*" } else { " " },
+                            p.guid,
+                            p.name
+                        );
+                    }
+                }
+            }
+            PowerAction::Set { target } => {
+                let plan = set_active_plan(&target)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    println!("Active power plan: {} ({})", plan.name, plan.guid);
+                }
+            }
+        },
+        Commands::Trim { target } => {
+            let pids = resolve_pids(&target);
+            let mut results = Vec::new();
+            for pid in pids {
+                match trim_working_set(pid) {
+                    Ok(mb) => results.push(json!({ "pid": pid, "reclaimed_mb": mb })),
+                    Err(e) => results.push(json!({ "pid": pid, "error": e.to_string() })),
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for r in results {
+                    println!("{r}");
+                }
+            }
+        }
+        Commands::Eco { target, enabled } => {
+            let pids = resolve_pids(&target);
+            let mut results = Vec::new();
+            for pid in pids {
+                match set_process_eco_mode(pid, enabled) {
+                    Ok(()) => results.push(json!({ "pid": pid, "eco_mode": enabled })),
+                    Err(e) => results.push(json!({ "pid": pid, "error": e.to_string() })),
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for r in results {
+                    println!("{r}");
+                }
+            }
+        }
+        Commands::MemPrio { target, priority } => {
+            let mem = MemoryPriority::parse_loose(&priority)?;
+            let pids = resolve_pids(&target);
+            let mut results = Vec::new();
+            for pid in pids {
+                match set_process_memory_priority(pid, mem) {
+                    Ok(()) => results.push(json!({ "pid": pid, "memory_priority": mem })),
+                    Err(e) => results.push(json!({ "pid": pid, "error": e.to_string() })),
+                }
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for r in results {
+                    println!("{r}");
+                }
+            }
+        }
+        Commands::KeepAwake { enabled } => {
+            let mut cfg = load_config()?;
+            cfg.settings.keep_awake = enabled;
+            save_config(&mut cfg)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "keep_awake": enabled }))?);
+            } else {
+                println!("Keep-awake setting saved: {enabled}");
+            }
+        }
+        Commands::GameMode { enabled, active } => {
+            let mut cfg = load_config()?;
+            if let Some(e) = enabled {
+                cfg.game_mode.enabled = e;
+            }
+            if let Some(a) = active {
+                cfg.game_mode.manual_active = a;
+            }
+            save_config(&mut cfg)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&cfg.game_mode)?);
+            } else {
+                println!(
+                    "Game Mode: enabled={}, manual_active={}",
+                    cfg.game_mode.enabled, cfg.game_mode.manual_active
+                );
+            }
+        }
+        Commands::Probalance { action } => match action {
+            ProbalanceAction::Status => {
+                let cfg = load_config()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cfg.probalance)?);
+                } else {
+                    println!(
+                        "ProBalance: {} (threshold={:.1}%, samples={}, restore<{:.1}% after {}s)",
+                        if cfg.probalance.enabled { "enabled" } else { "disabled" },
+                        cfg.probalance.cpu_threshold_pct,
+                        cfg.probalance.consecutive_samples,
+                        cfg.probalance.restore_below_pct,
+                        cfg.probalance.restore_delay_secs
+                    );
+                }
+            }
+            ProbalanceAction::Enable => {
+                let mut cfg = load_config()?;
+                cfg.probalance.enabled = true;
+                save_config(&mut cfg)?;
+                println!("ProBalance enabled.");
+            }
+            ProbalanceAction::Disable => {
+                let mut cfg = load_config()?;
+                cfg.probalance.enabled = false;
+                save_config(&mut cfg)?;
+                println!("ProBalance disabled.");
+            }
+            ProbalanceAction::Events { limit } => {
+                let mut events = load_events();
+                events.truncate(limit);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&events)?);
+                } else if events.is_empty() {
+                    println!("No events recorded yet.");
+                } else {
+                    for e in events {
+                        println!(
+                            "{} [{:<10}] PID {:<6} {:<20} {:>5.1}%  {}",
+                            e.timestamp.format("%H:%M:%S"),
+                            e.kind,
+                            e.pid,
+                            e.process_name,
+                            e.cpu_pct,
+                            e.detail
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Usage { action } => match action {
+            UsageAction::Status => {
+                let cfg = load_config()?;
+                let st = telemetry_status(&cfg.telemetry);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Usage Telemetry: {}", if cfg.telemetry.enabled { "enabled" } else { "disabled" });
+                    println!("  Path:      {}", st.path);
+                    println!(
+                        "  Size:      {:.1} KB / {:.0} KB ({} samples)",
+                        st.size_bytes as f64 / 1024.0,
+                        st.max_bytes as f64 / 1024.0,
+                        st.sample_count
+                    );
+                    println!("  Retention: {}h | interval: {}s", st.retention_hours, cfg.telemetry.sample_interval_secs);
+                }
+            }
+            UsageAction::Tail { limit } => {
+                let samples = read_samples(Some(limit), None);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&samples)?);
+                } else if samples.is_empty() {
+                    println!("No usage samples yet.");
+                } else {
+                    for s in samples {
+                        let top = s
+                            .top_cpu
+                            .first()
+                            .map(|p| format!("{} ({:.1}%)", p.n, p.c))
+                            .unwrap_or_else(|| "-".into());
+                        println!(
+                            "{}  CPU {:>5.1}%  MEM {:>7.0} MB  PROCS {:<4} FG {:<16} TOP {top}",
+                            s.ts.format("%H:%M:%S"),
+                            s.cpu,
+                            s.mem_mb,
+                            s.procs,
+                            s.fg.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            UsageAction::Summary { hours, top } => {
+                let summary = summarize_usage(hours, top);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    println!(
+                        "Usage Summary (last {}h, {} samples)",
+                        summary.window_hours, summary.samples
+                    );
+                    println!(
+                        "  CPU:  avg {:.1}% | peak {:.1}%",
+                        summary.avg_cpu, summary.peak_cpu
+                    );
+                    println!(
+                        "  MEM:  avg {:.0} MB | peak {:.0} MB | self avg {:.2} MB",
+                        summary.avg_mem_mb, summary.peak_mem_mb, summary.avg_self_mb
+                    );
+                    if !summary.top_cpu_hogs.is_empty() {
+                        println!("  Top CPU hogs:");
+                        for h in &summary.top_cpu_hogs {
+                            println!(
+                                "    {:<20} avg {:>5.1}%  peak {:>5.1}%  ({}x)",
+                                h.name, h.avg_cpu, h.peak_cpu, h.appearances
+                            );
+                        }
+                    }
+                }
+            }
+            UsageAction::Clean { all } => {
+                if all {
+                    clear_usage_log()?;
+                    println!("Cleared usage telemetry log.");
+                } else {
+                    let cfg = load_config()?;
+                    let removed = prune_usage_log(cfg.telemetry.max_bytes, cfg.telemetry.retention_hours)?;
+                    println!("Pruned {removed} old/excess sample(s).");
+                }
+            }
+        },
+        Commands::Install { autostart: auto } => {
+            let st = autostart::install_app(auto)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("Installed ThreadLodge v{}", env!("CARGO_PKG_VERSION"));
+                println!("  Exe:       {}", st.exe_path);
+                println!("  Uninstall: {}", st.uninstall_key);
+                println!("  App Paths: {}", st.app_paths_key);
+                println!("  Autostart: {}", if st.autostart_enabled { "enabled" } else { "disabled" });
+            }
+        }
+        Commands::Uninstall => {
+            let st = autostart::uninstall_app()?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("Unregistered ThreadLodge from Windows.");
+                println!("  Exe remains at: {} (delete manually if desired)", st.exe_path);
+            }
+        }
+        Commands::Diag => {
+            let topo = CpuTopology::detect();
+            let mem = memory_status();
+            let timer = timer_resolution_ms();
+            let standby = standby_memory_info();
+            let session = detect_session_state(None);
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "topology": {
+                            "summary": topo.summary(),
+                            "logical_cpus": topo.logical_cpus,
+                            "physical_cores": topo.physical_cores,
+                            "p_cores": topo.p_core_count,
+                            "e_cores": topo.e_core_count,
+                            "is_hybrid": topo.is_hybrid,
+                            "l3_groups": topo.l3_groups,
+                        },
+                        "memory": mem,
+                        "standby": standby,
+                        "timer_resolution": timer,
+                        "session_state": session,
+                    }))?
+                );
+            } else {
+                println!("ThreadLodge v{} Diagnostics (zero WMI)", env!("CARGO_PKG_VERSION"));
+                println!("  CPU Topology: {}", topo.summary());
+                println!(
+                    "  Memory:       {}% used ({:.0} MB avail / {:.0} MB total)",
+                    mem.load_pct, mem.avail_mb, mem.total_mb
+                );
+                if let Some(s) = standby {
+                    println!(
+                        "  Mem Lists:    standby {:.0} MB | modified {:.0} MB | free {:.0} MB | zero {:.0} MB",
+                        s.standby_mb, s.modified_mb, s.free_mb, s.zero_mb
+                    );
+                }
+                if let Some(t) = timer {
+                    println!(
+                        "  Timer Res:    current {:.3} ms (range {:.3} – {:.3} ms)",
+                        t.current_ms, t.max_ms, t.min_ms
+                    );
+                }
+                println!("  Session:      {session:?}");
+            }
+        }
+        Commands::Preset { name } => {
+            let kind = PresetKind::parse_loose(&name)?;
+            let mut cfg = load_config()?;
+            let label = apply_preset(&mut cfg, kind);
+            save_config(&mut cfg)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "preset": label }))?);
+            } else {
+                println!("Applied preset: {label}");
+            }
+        }
     }
 
     Ok(())
+}
+
+fn resolve_pids(target: &str) -> Vec<u32> {
+    if let Ok(pid) = target.trim().parse::<u32>() {
+        return vec![pid];
+    }
+    let norm = normalize_proc_name(target);
+    list_processes(false)
+        .into_iter()
+        .filter(|p| p.normalized_name == norm)
+        .map(|p| p.pid)
+        .collect()
 }
 
 fn set_rule_state(target: &str, enabled: bool, as_json: bool) -> Result<()> {
