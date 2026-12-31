@@ -190,6 +190,9 @@ mod imp {
             lparam: isize,
         ) -> i32;
         fn IsWindowVisible(hwnd: HANDLE) -> i32;
+        fn ShowWindow(hwnd: HANDLE, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: HANDLE) -> i32;
+        fn BringWindowToTop(hwnd: HANDLE) -> i32;
         fn GetWindowTextLengthW(hwnd: HANDLE) -> i32;
         fn GetWindowTextW(hwnd: HANDLE, string: *mut u16, max_count: i32) -> i32;
     }
@@ -488,6 +491,67 @@ mod imp {
             flags |= ES_DISPLAY_REQUIRED;
         }
         unsafe { SetThreadExecutionState(flags) != 0 }
+    }
+
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    struct ShowTarget<'a> {
+        pid: u32,
+        title: &'a str,
+        found: Option<HANDLE>,
+    }
+
+    unsafe extern "system" fn find_own_window_cb(hwnd: HANDLE, lparam: isize) -> i32 {
+        let state = unsafe { &mut *(lparam as *mut ShowTarget<'_>) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != state.pid {
+            return 1;
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return 1;
+        }
+        let cap = (len as usize).min(256) + 1;
+        let mut buf = vec![0u16; cap];
+        let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), cap as i32) };
+        if copied <= 0 {
+            return 1;
+        }
+        let text = String::from_utf16_lossy(&buf[..copied as usize]);
+        if text == state.title {
+            state.found = Some(hwnd);
+            return 0;
+        }
+        1
+    }
+
+    /// Shows, restores, and focuses this process's main window by exact title even if hidden.
+    pub fn show_own_window(title: &str) -> bool {
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut state = ShowTarget {
+            pid,
+            title,
+            found: None,
+        };
+        unsafe {
+            EnumWindows(
+                Some(find_own_window_cb),
+                &mut state as *mut ShowTarget<'_> as isize,
+            );
+        }
+        if let Some(hwnd) = state.found {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn get_process_priority(pid: u32) -> Option<PriorityClass> {
@@ -1173,6 +1237,7 @@ mod imp {
     pub fn detect_session_state(_fg_norm_name: Option<&str>) -> SessionState { SessionState::Active }
     pub fn list_processes(_include_meta: bool) -> Vec<ProcessEntry> { Vec::new() }
     pub fn foreground_pid() -> Option<u32> { None }
+    pub fn show_own_window(_title: &str) -> bool { false }
     pub fn idle_duration_secs() -> u64 { 0 }
     pub fn set_keep_awake(_system: bool, _display: bool) -> bool { false }
     pub fn get_process_priority(_pid: u32) -> Option<PriorityClass> { None }
@@ -1204,5 +1269,5 @@ pub use imp::{
     set_process_affinity, set_process_cpu_set_ids,
     set_process_eco_mode, set_process_io_priority, set_process_memory_priority,
     set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
-    standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
+    show_own_window, standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
 };

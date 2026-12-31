@@ -13,7 +13,7 @@ use crate::telemetry::{clear_usage_log, prune_usage_log, summarize_usage, teleme
 use crate::tweaks::{TweakItem, list_tweaks, open_uri, set_tweak};
 use crate::win::{
     ProcessEntry, foreground_pid, memory_status, set_process_eco_mode, set_process_priority,
-    standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
+    show_own_window, standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -23,6 +23,8 @@ use eframe::egui::{
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
@@ -327,6 +329,8 @@ struct TrayHandle {
     id_apply: String,
     id_trim: String,
     id_quit: String,
+    open_flag: Arc<AtomicBool>,
+    menu_rx: Receiver<String>,
 }
 
 fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
@@ -335,7 +339,7 @@ fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
-fn build_tray(start_guard: bool, cfg: &Config) -> Option<TrayHandle> {
+fn build_tray(start_guard: bool, cfg: &Config, ctx: &egui::Context) -> Option<TrayHandle> {
     let (rgba, w, h) = load_icon_rgba()?;
     let icon = TrayIconImage::from_rgba(rgba, w, h).ok()?;
     let menu = Menu::new();
@@ -360,6 +364,7 @@ fn build_tray(start_guard: bool, cfg: &Config) -> Option<TrayHandle> {
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
 
+    let id_open = item_open.id().0.clone();
     let tray = TrayIconBuilder::new()
         .with_tooltip("ThreadLodge — Zero-WMI Scheduler")
         .with_icon(icon)
@@ -368,9 +373,45 @@ fn build_tray(start_guard: bool, cfg: &Config) -> Option<TrayHandle> {
         .build()
         .ok()?;
 
+    // Wake winit/eframe immediately AND unhide via Win32 when the window is hidden in tray.
+    let open_flag = Arc::new(AtomicBool::new(false));
+    let open_flag_cb = open_flag.clone();
+    let ctx_tray = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        let clicked = matches!(
+            ev,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        );
+        if clicked {
+            open_flag_cb.store(true, Ordering::SeqCst);
+            let _ = show_own_window("ThreadLodge");
+            ctx_tray.request_repaint();
+        }
+    }));
+
+    let (menu_tx, menu_rx) = mpsc::channel::<String>();
+    let id_open_cb = id_open.clone();
+    let open_flag_menu = open_flag.clone();
+    let ctx_menu = ctx.clone();
+    MenuEvent::set_event_handler(Some(move |ev: tray_icon::menu::MenuEvent| {
+        if ev.id.0 == id_open_cb {
+            open_flag_menu.store(true, Ordering::SeqCst);
+            let _ = show_own_window("ThreadLodge");
+        }
+        let _ = menu_tx.send(ev.id.0);
+        ctx_menu.request_repaint();
+    }));
+
     Some(TrayHandle {
         icon: tray,
-        id_open: item_open.id().0.clone(),
+        id_open,
         id_guard: item_guard.id().0.clone(),
         item_guard,
         id_pb: item_pb.id().0.clone(),
@@ -382,6 +423,8 @@ fn build_tray(start_guard: bool, cfg: &Config) -> Option<TrayHandle> {
         id_apply: item_apply.id().0.clone(),
         id_trim: item_trim.id().0.clone(),
         id_quit: item_quit.id().0.clone(),
+        open_flag,
+        menu_rx,
     })
 }
 
@@ -1316,7 +1359,7 @@ fn render_process_menu(
 }
 
 impl ThreadLodgeApp {
-    fn new(start_guard: bool, start_minimized: bool) -> Self {
+    fn new(start_guard: bool, start_minimized: bool, ctx: &egui::Context) -> Self {
         let cfg = load_config().unwrap_or_default();
         let mut rt = RuntimeEngine::default();
         let procs = rt.snapshot_with_cpu();
@@ -1325,7 +1368,7 @@ impl ThreadLodgeApp {
         let tweaks = list_tweaks();
         let autostart_on = autostart::status().enabled;
         let registered = autostart::is_registered();
-        let tray = build_tray(start_guard, &cfg);
+        let tray = build_tray(start_guard, &cfg, ctx);
         let initial_tab = match cfg.settings.default_start_page {
             StartPage::Performance => Tab::Performance,
             StartPage::Processes => Tab::Processes,
@@ -1557,31 +1600,18 @@ impl eframe::App for ThreadLodgeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        let mut tray_open = false;
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                tray_open = true;
-            }
-        }
-        if tray_open {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-
+        let mut tray_open = self
+            .tray
+            .as_ref()
+            .map(|t| t.open_flag.swap(false, Ordering::SeqCst))
+            .unwrap_or(false);
         let mut tray_actions = Vec::new();
         if let Some(ref tray) = self.tray {
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                let id = ev.id.0.as_str();
+            while let Ok(id) = tray.menu_rx.try_recv() {
                 if id == tray.id_open {
-                    tray_actions.push(0u8);
+                    tray_open = true;
                 } else if id == tray.id_guard {
-                    tray_actions.push(1);
+                    tray_actions.push(1u8);
                 } else if id == tray.id_pb {
                     tray_actions.push(2);
                 } else if id == tray.id_game {
@@ -1596,6 +1626,12 @@ impl eframe::App for ThreadLodgeApp {
                     tray_actions.push(7);
                 }
             }
+        }
+        if tray_open {
+            let _ = show_own_window("ThreadLodge");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         for act in tray_actions {
             match act {
@@ -4071,7 +4107,7 @@ pub fn run_gui(start_guard: bool, start_minimized: bool) -> Result<()> {
         options,
         Box::new(move |cc| {
             apply_fluent_theme(&cc.egui_ctx);
-            Ok(Box::new(ThreadLodgeApp::new(start_guard, start_minimized)))
+            Ok(Box::new(ThreadLodgeApp::new(start_guard, start_minimized, &cc.egui_ctx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
