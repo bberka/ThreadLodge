@@ -1,3 +1,4 @@
+mod autostart;
 mod config;
 mod engine;
 mod gui;
@@ -71,6 +72,11 @@ enum Commands {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// Manage Windows sign-in autostart for the daemon.
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
     /// Import persistent_rules.json from ThreadPilot.
     ImportThreadpilot {
         #[arg(long)]
@@ -128,6 +134,16 @@ enum BackupAction {
     Restore {
         backup: String,
     },
+}
+
+#[derive(Subcommand)]
+enum AutostartAction {
+    Status,
+    Install {
+        #[arg(long)]
+        command: Option<String>,
+    },
+    Remove,
 }
 
 fn parse_mask(s: &str) -> Result<u64> {
@@ -420,6 +436,22 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Autostart { action } => {
+            let st = match action {
+                AutostartAction::Status => autostart::status(),
+                AutostartAction::Install { command } => autostart::install(command.as_deref())?,
+                AutostartAction::Remove => autostart::remove()?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("Autostart: {}", if st.enabled { "enabled" } else { "disabled" });
+                println!("  Key:     {}", st.registry_key);
+                if let Some(cmd) = st.command {
+                    println!("  Command: {cmd}");
+                }
+            }
+        }
         Commands::ImportThreadpilot {
             path,
             include_disabled,

@@ -1,3 +1,4 @@
+use crate::autostart;
 use crate::config::{
     BackupEntry, Config, IoPriority, PriorityClass, Rule, config_path,
     default_threadpilot_rules_path, export_backup, import_threadpilot_rules, list_backups,
@@ -9,6 +10,10 @@ use anyhow::Result;
 use chrono::Utc;
 use eframe::egui;
 use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
+
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -48,6 +53,53 @@ struct ThreadLodgeApp {
     denylist_draft: String,
     backup_label: String,
     dirty: bool,
+    autostart_on: bool,
+    tray: Option<TrayHandle>,
+}
+
+struct TrayHandle {
+    _icon: TrayIcon,
+    id_open: String,
+    id_apply: String,
+    id_guard: String,
+    id_quit: String,
+}
+
+fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(ICON_PNG).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+fn build_tray() -> Option<TrayHandle> {
+    let (rgba, w, h) = load_icon_rgba()?;
+    let icon = TrayIconImage::from_rgba(rgba, w, h).ok()?;
+    let menu = Menu::new();
+    let item_open = MenuItem::new("Open ThreadLodge", true, None);
+    let item_apply = MenuItem::new("Apply Rules Now", true, None);
+    let item_guard = MenuItem::new("Toggle Guard", true, None);
+    let item_quit = MenuItem::new("Quit", true, None);
+    let sep = PredefinedMenuItem::separator();
+    let _ = menu.append(&item_open);
+    let _ = menu.append(&item_apply);
+    let _ = menu.append(&item_guard);
+    let _ = menu.append(&sep);
+    let _ = menu.append(&item_quit);
+
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("ThreadLodge")
+        .with_icon(icon)
+        .with_menu(Box::new(menu))
+        .build()
+        .ok()?;
+
+    Some(TrayHandle {
+        _icon: tray,
+        id_open: item_open.id().0.clone(),
+        id_apply: item_apply.id().0.clone(),
+        id_guard: item_guard.id().0.clone(),
+        id_quit: item_quit.id().0.clone(),
+    })
 }
 
 impl ThreadLodgeApp {
@@ -56,6 +108,8 @@ impl ThreadLodgeApp {
         let denylist_draft = cfg.settings.short_lived_denylist.join(", ");
         let procs = list_processes(true);
         let backups = list_backups().unwrap_or_default();
+        let autostart_on = autostart::status().enabled;
+        let tray = build_tray();
         Self {
             tab: Tab::Rules,
             cfg,
@@ -78,6 +132,8 @@ impl ThreadLodgeApp {
             denylist_draft,
             backup_label: String::new(),
             dirty: false,
+            autostart_on,
+            tray,
         }
     }
 
@@ -131,6 +187,37 @@ impl ThreadLodgeApp {
 
 impl eframe::App for ThreadLodgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut tray_actions = Vec::new();
+        if let Some(ref tray) = self.tray {
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                let id = ev.id.0.as_str();
+                if id == tray.id_open {
+                    tray_actions.push(0u8);
+                } else if id == tray.id_apply {
+                    tray_actions.push(1);
+                } else if id == tray.id_guard {
+                    tray_actions.push(2);
+                } else if id == tray.id_quit {
+                    tray_actions.push(3);
+                }
+            }
+        }
+        for act in tray_actions {
+            match act {
+                0 => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                1 => self.run_apply(false, false),
+                2 => {
+                    self.guard_enabled = !self.guard_enabled;
+                    self.push_log(format!("guard={}", self.guard_enabled));
+                }
+                3 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                _ => {}
+            }
+        }
+
         let poll = Duration::from_millis(self.cfg.settings.poll_interval_ms.max(500));
         if self.guard_enabled && self.last_guard_tick.elapsed() >= poll {
             self.run_apply(false, true);
@@ -499,6 +586,26 @@ impl ThreadLodgeApp {
         if ui.button("Save Settings").clicked() {
             self.save();
         }
+        if ui
+            .checkbox(&mut self.autostart_on, "Start daemon on Windows sign-in")
+            .changed()
+        {
+            let res = if self.autostart_on {
+                autostart::install(None)
+            } else {
+                autostart::remove()
+            };
+            match res {
+                Ok(s) => {
+                    self.autostart_on = s.enabled;
+                    self.status_line = format!("Autostart {}", if s.enabled { "enabled" } else { "disabled" });
+                }
+                Err(e) => {
+                    self.autostart_on = autostart::status().enabled;
+                    self.status_line = format!("Autostart error: {e}");
+                }
+            }
+        }
         ui.label(format!("Config: {}", config_path().display()));
 
         ui.separator();
@@ -538,11 +645,19 @@ fn parse_mask_opt(s: &str) -> Option<u64> {
 }
 
 pub fn run_gui(start_guard: bool) -> Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ThreadLodge")
+        .with_inner_size([980.0, 620.0])
+        .with_min_inner_size([720.0, 460.0]);
+    if let Some((rgba, width, height)) = load_icon_rgba() {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width,
+            height,
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ThreadLodge")
-            .with_inner_size([980.0, 620.0])
-            .with_min_inner_size([720.0, 460.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
