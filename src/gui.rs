@@ -10,8 +10,8 @@ use anyhow::Result;
 use chrono::Utc;
 use eframe::egui;
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -61,6 +61,7 @@ struct TrayHandle {
     _icon: TrayIcon,
     id_open: String,
     id_apply: String,
+    item_guard: CheckMenuItem,
     id_guard: String,
     id_quit: String,
 }
@@ -71,25 +72,28 @@ fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
-fn build_tray() -> Option<TrayHandle> {
+fn build_tray(start_guard: bool) -> Option<TrayHandle> {
     let (rgba, w, h) = load_icon_rgba()?;
     let icon = TrayIconImage::from_rgba(rgba, w, h).ok()?;
     let menu = Menu::new();
     let item_open = MenuItem::new("Open ThreadLodge", true, None);
+    let item_guard = CheckMenuItem::new("Guard Enabled", true, start_guard, None);
     let item_apply = MenuItem::new("Apply Rules Now", true, None);
-    let item_guard = MenuItem::new("Toggle Guard", true, None);
     let item_quit = MenuItem::new("Quit", true, None);
-    let sep = PredefinedMenuItem::separator();
+    let sep1 = PredefinedMenuItem::separator();
+    let sep2 = PredefinedMenuItem::separator();
     let _ = menu.append(&item_open);
-    let _ = menu.append(&item_apply);
+    let _ = menu.append(&sep1);
     let _ = menu.append(&item_guard);
-    let _ = menu.append(&sep);
+    let _ = menu.append(&item_apply);
+    let _ = menu.append(&sep2);
     let _ = menu.append(&item_quit);
 
     let tray = TrayIconBuilder::new()
         .with_tooltip("ThreadLodge")
         .with_icon(icon)
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .build()
         .ok()?;
 
@@ -98,6 +102,7 @@ fn build_tray() -> Option<TrayHandle> {
         id_open: item_open.id().0.clone(),
         id_apply: item_apply.id().0.clone(),
         id_guard: item_guard.id().0.clone(),
+        item_guard,
         id_quit: item_quit.id().0.clone(),
     })
 }
@@ -109,7 +114,7 @@ impl ThreadLodgeApp {
         let procs = list_processes(true);
         let backups = list_backups().unwrap_or_default();
         let autostart_on = autostart::status().enabled;
-        let tray = build_tray();
+        let tray = build_tray(start_guard);
         Self {
             tab: Tab::Rules,
             cfg,
@@ -187,6 +192,23 @@ impl ThreadLodgeApp {
 
 impl eframe::App for ThreadLodgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut tray_open = false;
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                tray_open = true;
+            }
+        }
+        if tray_open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         let mut tray_actions = Vec::new();
         if let Some(ref tray) = self.tray {
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
@@ -206,11 +228,15 @@ impl eframe::App for ThreadLodgeApp {
             match act {
                 0 => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 1 => self.run_apply(false, false),
                 2 => {
                     self.guard_enabled = !self.guard_enabled;
+                    if let Some(ref tray) = self.tray {
+                        tray.item_guard.set_checked(self.guard_enabled);
+                    }
                     self.push_log(format!("guard={}", self.guard_enabled));
                 }
                 3 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -249,7 +275,24 @@ impl eframe::App for ThreadLodgeApp {
                     if ui.button("Dry-Run").clicked() {
                         self.run_apply(true, false);
                     }
-                    ui.checkbox(&mut self.guard_enabled, "Guard Active");
+                    let guard_label = if self.guard_enabled {
+                        "● Guard ON"
+                    } else {
+                        "○ Guard OFF"
+                    };
+                    let guard_color = if self.guard_enabled {
+                        egui::Color32::from_rgb(80, 200, 120)
+                    } else {
+                        egui::Color32::from_rgb(220, 120, 100)
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(guard_label).color(guard_color));
+                    if ui.add(btn).clicked() {
+                        self.guard_enabled = !self.guard_enabled;
+                        if let Some(ref tray) = self.tray {
+                            tray.item_guard.set_checked(self.guard_enabled);
+                        }
+                        self.push_log(format!("guard={}", self.guard_enabled));
+                    }
                 });
             });
             ui.add_space(4.0);
