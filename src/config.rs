@@ -221,6 +221,41 @@ impl GpuPriority {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum GpuPreference {
+    Auto,
+    PowerSaving,
+    HighPerformance,
+}
+
+impl GpuPreference {
+    pub fn to_pref_num(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::PowerSaving => 1,
+            Self::HighPerformance => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Let Windows decide",
+            Self::PowerSaving => "Power saving (iGPU)",
+            Self::HighPerformance => "High performance (dGPU)",
+        }
+    }
+
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "auto" | "default" | "0" => Ok(Self::Auto),
+            "power_saving" | "powersaving" | "igpu" | "eco" | "low" | "1" => Ok(Self::PowerSaving),
+            "high_performance" | "highperformance" | "dgpu" | "high" | "2" => Ok(Self::HighPerformance),
+            other => bail!("Unknown GPU preference: {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum PresetKind {
     LinuxSmooth,
     CompetitiveGaming,
@@ -261,7 +296,7 @@ pub fn apply_preset(cfg: &mut Config, preset: PresetKind) -> &'static str {
             cfg.smart_trim.min_ram_load_pct = 80;
             cfg.game_mode.enabled = true;
             cfg.game_mode.auto_detect_fullscreen = true;
-            "Linux Smooth"
+            "Responsive Desktop"
         }
         PresetKind::CompetitiveGaming => {
             cfg.probalance.enabled = true;
@@ -372,6 +407,10 @@ pub struct Rule {
     pub page_priority: Option<u32>,
     #[serde(default)]
     pub gpu_priority: Option<GpuPriority>,
+    #[serde(default)]
+    pub gpu_preference: Option<GpuPreference>,
+    #[serde(default)]
+    pub keep_precise_timers: Option<bool>,
     #[serde(default)]
     pub efficiency_mode: Option<bool>,
     #[serde(default)]
@@ -558,6 +597,19 @@ pub struct SmartTrimSettings {
     pub exclude_foreground: bool,
     #[serde(default = "default_pb_exclusions")]
     pub exclusions: Vec<String>,
+    #[serde(default)]
+    pub auto_purge_standby: bool,
+    #[serde(default = "default_purge_min_avail")]
+    pub standby_purge_min_avail_mb: u64,
+    #[serde(default = "default_purge_min_standby")]
+    pub standby_purge_min_standby_mb: u64,
+}
+
+fn default_purge_min_avail() -> u64 {
+    2048
+}
+fn default_purge_min_standby() -> u64 {
+    4096
 }
 
 fn default_trim_interval() -> u64 {
@@ -591,6 +643,9 @@ impl Default for SmartTrimSettings {
             max_cpu_pct: default_trim_max_cpu(),
             exclude_foreground: true,
             exclusions: default_pb_exclusions(),
+            auto_purge_standby: false,
+            standby_purge_min_avail_mb: default_purge_min_avail(),
+            standby_purge_min_standby_mb: default_purge_min_standby(),
         }
     }
 }
@@ -828,6 +883,12 @@ pub struct DaemonSettings {
     pub notify_game_mode: bool,
     #[serde(default)]
     pub notify_silent_in_game: bool,
+    #[serde(default)]
+    pub hotkeys_enabled: bool,
+    #[serde(default)]
+    pub anti_stutter_owned_guid: Option<String>,
+    #[serde(default)]
+    pub anti_stutter_prev_guid: Option<String>,
 }
 
 fn default_max_event_history() -> usize {
@@ -879,6 +940,9 @@ impl Default for DaemonSettings {
             notify_errors: true,
             notify_game_mode: true,
             notify_silent_in_game: false,
+            hotkeys_enabled: false,
+            anti_stutter_owned_guid: None,
+            anti_stutter_prev_guid: None,
         }
     }
 }
@@ -1032,6 +1096,23 @@ pub fn list_backups() -> Result<Vec<BackupEntry>> {
     Ok(entries)
 }
 
+pub fn delete_backup(path_or_name: &str) -> Result<()> {
+    let dir = backups_dir();
+    let candidate = Path::new(path_or_name);
+    let target = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        dir.join(candidate)
+    };
+    let canon_dir = fs::canonicalize(&dir)?;
+    let canon_target = fs::canonicalize(&target)?;
+    if !canon_target.starts_with(&canon_dir) {
+        bail!("Refusing to delete file outside backups directory");
+    }
+    fs::remove_file(&canon_target)?;
+    Ok(())
+}
+
 pub fn restore_backup(path_or_name: &str) -> Result<Config> {
     let candidate = PathBuf::from(path_or_name);
     let path = if candidate.exists() {
@@ -1048,13 +1129,60 @@ pub fn restore_backup(path_or_name: &str) -> Result<Config> {
     Ok(cfg)
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSource {
+    Auto,
+    ThreadPilot,
+    ProcessLasso,
+    ThreadLodgeJson,
+    Csv,
+}
+
+impl ImportSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto-detect file",
+            Self::ThreadPilot => "ThreadPilot (persistent_rules.json)",
+            Self::ProcessLasso => "Process Lasso (prolasso.ini)",
+            Self::ThreadLodgeJson => "ThreadLodge JSON / Backup",
+            Self::Csv => "CSV Rules (.csv)",
+        }
+    }
+
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "auto" => Ok(Self::Auto),
+            "threadpilot" | "thread_pilot" | "tp" => Ok(Self::ThreadPilot),
+            "processlasso" | "process_lasso" | "lasso" | "prolasso" | "ini" => Ok(Self::ProcessLasso),
+            "threadlodge" | "thread_lodge" | "json" | "backup" => Ok(Self::ThreadLodgeJson),
+            "csv" => Ok(Self::Csv),
+            other => bail!("Unknown import source: {other}"),
+        }
+    }
+
+    pub fn default_path(self) -> Option<PathBuf> {
+        match self {
+            Self::ThreadPilot => default_threadpilot_rules_path(),
+            Self::ProcessLasso => default_process_lasso_path(),
+            Self::ThreadLodgeJson => list_backups()
+                .ok()
+                .and_then(|v| v.into_iter().next().map(|b| PathBuf::from(b.path))),
+            Self::Auto | Self::Csv => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportSummary {
     pub source: String,
+    pub format_detected: String,
     pub total_in_source: usize,
     pub imported: usize,
     pub skipped_disabled: usize,
     pub backup_created: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1086,17 +1214,622 @@ pub fn default_threadpilot_rules_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-pub fn import_threadpilot_rules(
-    source_path: &Path,
+pub fn default_process_lasso_path() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var_os("PROGRAMDATA")
+            .map(|d| PathBuf::from(d).join("ProcessLasso").join("config").join("prolasso.ini")),
+        std::env::var_os("APPDATA")
+            .map(|d| PathBuf::from(d).join("ProcessLasso").join("config").join("prolasso.ini")),
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("ProcessLasso").join("config").join("prolasso.ini")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.exists())
+}
+
+fn blank_rule(proc_norm: String, id: String, name: String, enabled: bool) -> Rule {
+    Rule {
+        id,
+        name,
+        process_name: proc_norm,
+        executable_path: None,
+        enabled,
+        priority: None,
+        affinity_mask: None,
+        cpu_sets: None,
+        cpu_preset: None,
+        cpu_cap_pct: None,
+        ideal_processor: None,
+        io_priority: None,
+        memory_priority: None,
+        page_priority: None,
+        gpu_priority: None,
+        gpu_preference: None,
+        keep_precise_timers: None,
+        efficiency_mode: None,
+        power_plan_guid: None,
+        instance_balancer: None,
+        inherit_children: None,
+        keep_awake: None,
+        pinned: None,
+        watchdog: None,
+        watchdog_args: None,
+        disallowed: None,
+        description: None,
+        updated_at: Utc::now(),
+    }
+}
+
+fn upsert_rule(rules: &mut Vec<Rule>, new_rule: Rule) {
+    let proc_norm = new_rule.normalized_process_name();
+    if let Some(slot) = rules
+        .iter_mut()
+        .find(|x| x.normalized_process_name() == proc_norm && x.executable_path == new_rule.executable_path)
+    {
+        *slot = new_rule;
+    } else {
+        rules.push(new_rule);
+    }
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    // Heuristic for BOM-less UTF-16LE (common in some INI exports).
+    if bytes.len() >= 4 && bytes.iter().skip(1).step_by(2).take(32).filter(|&&b| b == 0).count() > 8 {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_bool_loose(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "enabled" => Some(true),
+        "0" | "false" | "no" | "off" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_affinity_mask_loose(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().filter(|&m| m > 0);
+    }
+    if let Ok(m) = t.parse::<u64>() {
+        return (m > 0).then_some(m);
+    }
+    // Try semicolon/comma-separated CPU ranges like "0-3;5-7".
+    let range_str = t.replace(';', ",");
+    if let Ok(cpus) = parse_cpu_sets(&range_str) {
+        let mut mask = 0u64;
+        for c in cpus {
+            if c < 64 {
+                mask |= 1u64 << c;
+            }
+        }
+        return (mask > 0).then_some(mask);
+    }
+    None
+}
+
+fn parse_threadpilot_str(raw: &str) -> Result<(Vec<Rule>, usize)> {
+    let tp_rules: Vec<TpRule> =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).context("Failed to parse ThreadPilot rules JSON")?;
+    let total = tp_rules.len();
+    let mut out = Vec::with_capacity(total);
+    for r in tp_rules {
+        let proc_norm = normalize_proc_name(&r.process_name);
+        if proc_norm.is_empty() {
+            continue;
+        }
+        let enabled = r.is_enabled.unwrap_or(true);
+        let id = r
+            .id
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("tp_{proc_norm}"));
+        let name = r.name.unwrap_or_else(|| format!("{proc_norm} rule"));
+        let mut rule = blank_rule(proc_norm, id, name, enabled);
+        rule.executable_path = r.executable_path;
+        rule.priority = if r.apply_priority_on_start.unwrap_or(true) {
+            r.priority.and_then(PriorityClass::from_win32)
+        } else {
+            None
+        };
+        rule.affinity_mask = if r.apply_affinity_on_start.unwrap_or(false) {
+            r.legacy_affinity_mask.filter(|&m| m > 0)
+        } else {
+            None
+        };
+        rule.io_priority = if r.apply_io_priority_on_start.unwrap_or(false) {
+            r.io_priority.and_then(IoPriority::from_win32)
+        } else {
+            None
+        };
+        rule.memory_priority = if r.apply_memory_priority_on_start.unwrap_or(false) {
+            r.memory_priority.and_then(MemoryPriority::from_win32)
+        } else {
+            None
+        };
+        rule.efficiency_mode = if r.apply_efficiency_mode_on_start.unwrap_or(false) {
+            r.efficiency_mode
+        } else {
+            None
+        };
+        rule.description = r.description;
+        out.push(rule);
+    }
+    Ok((out, total))
+}
+
+fn parse_threadlodge_json_str(raw: &str) -> Result<(Vec<Rule>, usize)> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.starts_with('[') {
+        let rules: Vec<Rule> = serde_json::from_str(trimmed).context("Failed to parse rules JSON array")?;
+        let total = rules.len();
+        return Ok((rules, total));
+    }
+    let cfg: Config = serde_json::from_str(trimmed).context("Failed to parse ThreadLodge config/backup JSON")?;
+    let total = cfg.rules.len();
+    Ok((cfg.rules, total))
+}
+
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    let _ = chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if cur.is_empty() => in_quotes = true,
+            ',' if !in_quotes => {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
+fn parse_csv_rules_str(raw: &str) -> Result<(Vec<Rule>, usize, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let mut lines = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let Some(first) = lines.next() else {
+        return Ok((Vec::new(), 0, warnings));
+    };
+    let first_cols = split_csv_line(first);
+    let norm_cols: Vec<String> = first_cols
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase().replace(['-', ' '], "_"))
+        .collect();
+    let has_header = norm_cols.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "process_name" | "process" | "exe" | "image" | "priority" | "io_priority" | "memory_priority"
+        )
+    });
+
+    let mut data_rows: Vec<Vec<String>> = Vec::new();
+    let headers: Vec<String> = if has_header {
+        norm_cols
+    } else {
+        data_rows.push(first_cols);
+        vec![
+            "process_name".into(),
+            "priority".into(),
+            "io_priority".into(),
+            "memory_priority".into(),
+            "efficiency_mode".into(),
+        ]
+    };
+    for line in lines {
+        data_rows.push(split_csv_line(line));
+    }
+
+    let mut out = Vec::new();
+    let total = data_rows.len();
+    for (idx, row) in data_rows.into_iter().enumerate() {
+        let mut proc_raw = String::new();
+        let mut rule_name = String::new();
+        let mut exe_path = None;
+        let mut enabled = true;
+        let mut priority = None;
+        let mut io_priority = None;
+        let mut memory_priority = None;
+        let mut page_priority = None;
+        let mut affinity_mask = None;
+        let mut cpu_sets = None;
+        let mut cpu_preset = None;
+        let mut cpu_cap_pct = None;
+        let mut gpu_priority = None;
+        let mut gpu_preference = None;
+        let mut keep_precise_timers = None;
+        let mut efficiency_mode = None;
+        let mut disallowed = None;
+        let mut keep_awake = None;
+        let mut description = None;
+
+        for (ci, col) in headers.iter().enumerate() {
+            let val = row.get(ci).map(|s| s.trim()).unwrap_or("");
+            if val.is_empty() {
+                continue;
+            }
+            match col.as_str() {
+                "process_name" | "process" | "exe" | "image" => proc_raw = val.to_string(),
+                "rule_name" => rule_name = val.to_string(),
+                "name" => {
+                    if proc_raw.is_empty() && !headers.iter().any(|h| matches!(h.as_str(), "process_name" | "process" | "exe" | "image")) {
+                        proc_raw = val.to_string();
+                    } else {
+                        rule_name = val.to_string();
+                    }
+                }
+                "executable_path" | "path" | "exe_path" => exe_path = Some(val.to_string()),
+                "enabled" => {
+                    if let Some(b) = parse_bool_loose(val) {
+                        enabled = b;
+                    }
+                }
+                "priority" | "priority_class" => match PriorityClass::parse_loose(val) {
+                    Ok(p) => priority = Some(p),
+                    Err(e) => warnings.push(format!("Row {}: {e}", idx + 1)),
+                },
+                "io_priority" | "io" => match IoPriority::parse_loose(val) {
+                    Ok(p) => io_priority = Some(p),
+                    Err(e) => warnings.push(format!("Row {}: {e}", idx + 1)),
+                },
+                "memory_priority" | "mem_priority" | "mem" => match MemoryPriority::parse_loose(val) {
+                    Ok(p) => memory_priority = Some(p),
+                    Err(e) => warnings.push(format!("Row {}: {e}", idx + 1)),
+                },
+                "page_priority" => page_priority = val.parse::<u32>().ok(),
+                "affinity" | "affinity_mask" => affinity_mask = parse_affinity_mask_loose(val),
+                "cpu_sets" => match parse_cpu_sets(val) {
+                    Ok(s) => cpu_sets = Some(s),
+                    Err(e) => warnings.push(format!("Row {}: cpu_sets {e}", idx + 1)),
+                },
+                "cpu_preset" | "preset" => match CpuPreset::parse_loose(val) {
+                    Ok(p) => cpu_preset = Some(p),
+                    Err(e) => warnings.push(format!("Row {}: {e}", idx + 1)),
+                },
+                "cpu_cap_pct" | "cpu_cap" => cpu_cap_pct = val.parse::<u32>().ok().filter(|&v| (1..=100).contains(&v)),
+                "gpu_priority" => gpu_priority = GpuPriority::parse_loose(val).ok(),
+                "gpu_preference" | "gpu_pref" => gpu_preference = GpuPreference::parse_loose(val).ok(),
+                "keep_precise_timers" | "precise_timers" => keep_precise_timers = parse_bool_loose(val),
+                "efficiency_mode" | "eco" | "eco_mode" => efficiency_mode = parse_bool_loose(val),
+                "disallowed" => disallowed = parse_bool_loose(val),
+                "keep_awake" => keep_awake = parse_bool_loose(val),
+                "description" | "notes" => description = Some(val.to_string()),
+                _ => {}
+            }
+        }
+
+        let norm = normalize_proc_name(&proc_raw);
+        if norm.is_empty() {
+            warnings.push(format!("Row {}: missing process_name", idx + 1));
+            continue;
+        }
+        let id = format!("csv_{norm}");
+        let name = if rule_name.is_empty() {
+            format!("{norm} rule")
+        } else {
+            rule_name
+        };
+        let mut rule = blank_rule(norm, id, name, enabled);
+        rule.executable_path = exe_path;
+        rule.priority = priority;
+        rule.io_priority = io_priority;
+        rule.memory_priority = memory_priority;
+        rule.page_priority = page_priority;
+        rule.affinity_mask = affinity_mask;
+        rule.cpu_sets = cpu_sets;
+        rule.cpu_preset = cpu_preset;
+        rule.cpu_cap_pct = cpu_cap_pct;
+        rule.gpu_priority = gpu_priority;
+        rule.gpu_preference = gpu_preference;
+        rule.keep_precise_timers = keep_precise_timers;
+        rule.efficiency_mode = efficiency_mode;
+        rule.disallowed = disallowed;
+        rule.keep_awake = keep_awake;
+        rule.description = description;
+        out.push(rule);
+    }
+    Ok((out, total, warnings))
+}
+
+fn split_proc_name_and_path(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        let base = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(trimmed);
+        (normalize_proc_name(base), Some(trimmed.to_string()))
+    } else {
+        (normalize_proc_name(trimmed), None)
+    }
+}
+
+fn parse_lasso_priority(s: &str) -> Option<PriorityClass> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Ok(code) = t.parse::<u32>() {
+        return PriorityClass::from_win32(code);
+    }
+    PriorityClass::parse_loose(&t).ok()
+}
+
+fn parse_lasso_io(s: &str) -> Option<IoPriority> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Ok(code) = t.parse::<u32>() {
+        return IoPriority::from_win32(code);
+    }
+    IoPriority::parse_loose(&t).ok()
+}
+
+fn parse_lasso_mem(s: &str) -> Option<MemoryPriority> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Ok(code) = t.parse::<u32>() {
+        return MemoryPriority::from_win32(code);
+    }
+    MemoryPriority::parse_loose(&t).ok()
+}
+
+fn parse_process_lasso_ini_str(raw: &str) -> Result<(Vec<Rule>, usize, Vec<String>)> {
+    use std::collections::BTreeMap;
+    let mut warnings = Vec::new();
+    let mut map: BTreeMap<String, Rule> = BTreeMap::new();
+
+    fn get_or_insert<'a>(
+        map: &'a mut BTreeMap<String, Rule>,
+        raw_proc: &str,
+    ) -> Option<&'a mut Rule> {
+        let (norm, exe) = split_proc_name_and_path(raw_proc);
+        if norm.is_empty() {
+            return None;
+        }
+        let entry = map.entry(norm.clone()).or_insert_with(|| {
+            let mut r = blank_rule(norm.clone(), format!("pl_{norm}"), format!("{norm} rule"), true);
+            r.description = Some("Imported from Process Lasso".into());
+            r
+        });
+        if entry.executable_path.is_none() && exe.is_some() {
+            entry.executable_path = exe;
+        }
+        Some(entry)
+    }
+
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+        match key.as_str() {
+            "defaultpriorities" => {
+                for pair in parts.chunks_exact(2) {
+                    if let Some(prio) = parse_lasso_priority(pair[1]) {
+                        if let Some(r) = get_or_insert(&mut map, pair[0]) {
+                            r.priority = Some(prio);
+                        }
+                    } else if !pair[0].is_empty() {
+                        warnings.push(format!("Skipped priority '{}' for {}", pair[1], pair[0]));
+                    }
+                }
+            }
+            "defaultaffinitiesex" => {
+                // Process Lasso format: proc.exe,group,cpus (triples) — fallback to pairs if len % 2 == 0 and len % 3 != 0
+                if parts.len() % 3 == 0 {
+                    for triple in parts.chunks_exact(3) {
+                        let spec = triple[2];
+                        if let Some(mask) = parse_affinity_mask_loose(spec) {
+                            if let Some(r) = get_or_insert(&mut map, triple[0]) {
+                                r.affinity_mask = Some(mask);
+                            }
+                        } else if !triple[0].is_empty() && !spec.is_empty() {
+                            warnings.push(format!("Skipped affinity '{}' for {}", spec, triple[0]));
+                        }
+                    }
+                } else {
+                    for pair in parts.chunks_exact(2) {
+                        if let Some(mask) = parse_affinity_mask_loose(pair[1])
+                            && let Some(r) = get_or_insert(&mut map, pair[0])
+                        {
+                            r.affinity_mask = Some(mask);
+                        }
+                    }
+                }
+            }
+            "defaultaffinities" => {
+                for pair in parts.chunks_exact(2) {
+                    if let Some(mask) = parse_affinity_mask_loose(pair[1])
+                        && let Some(r) = get_or_insert(&mut map, pair[0])
+                    {
+                        r.affinity_mask = Some(mask);
+                    }
+                }
+            }
+            "defaultcpusets" => {
+                for pair in parts.chunks_exact(2) {
+                    let norm_set = pair[1].replace(';', ",");
+                    if let Ok(sets) = parse_cpu_sets(&norm_set)
+                        && let Some(r) = get_or_insert(&mut map, pair[0])
+                    {
+                        r.cpu_sets = Some(sets);
+                    }
+                }
+            }
+            "iopriorities" | "defaultiopriorities" => {
+                for pair in parts.chunks_exact(2) {
+                    if let Some(io) = parse_lasso_io(pair[1])
+                        && let Some(r) = get_or_insert(&mut map, pair[0])
+                    {
+                        r.io_priority = Some(io);
+                    }
+                }
+            }
+            "memorypriorities" | "defaultmemorypriorities" => {
+                for pair in parts.chunks_exact(2) {
+                    if let Some(mp) = parse_lasso_mem(pair[1])
+                        && let Some(r) = get_or_insert(&mut map, pair[0])
+                    {
+                        r.memory_priority = Some(mp);
+                    }
+                }
+            }
+            "efficiencymodes" | "defaultefficiencymodes" => {
+                for pair in parts.chunks_exact(2) {
+                    if let Some(b) = parse_bool_loose(pair[1])
+                        && let Some(r) = get_or_insert(&mut map, pair[0])
+                    {
+                        r.efficiency_mode = Some(b);
+                    }
+                }
+            }
+            "gpupriorities" | "defaultgpupriorities" => {
+                for pair in parts.chunks_exact(2) {
+                    if let Ok(gp) = GpuPriority::parse_loose(pair[1])
+                        && let Some(r) = get_or_insert(&mut map, pair[0])
+                    {
+                        r.gpu_priority = Some(gp);
+                    }
+                }
+            }
+            "keepawakeprocesses" | "sleepdisabledprocesses" => {
+                for proc_raw in parts {
+                    if let Some(r) = get_or_insert(&mut map, proc_raw) {
+                        r.keep_awake = Some(true);
+                    }
+                }
+            }
+            "disallowedprocesses" => {
+                for proc_raw in parts {
+                    if let Some(r) = get_or_insert(&mut map, proc_raw) {
+                        r.disallowed = Some(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let rules: Vec<Rule> = map.into_values().collect();
+    let total = rules.len();
+    Ok((rules, total, warnings))
+}
+
+fn detect_import_source(source_path: &Path, raw: &str) -> ImportSource {
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "ini" => return ImportSource::ProcessLasso,
+        "csv" => return ImportSource::Csv,
+        _ => {}
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+        if v.is_object() && v.get("rules").is_some() {
+            return ImportSource::ThreadLodgeJson;
+        }
+        if let Some(arr) = v.as_array() {
+            if let Some(first) = arr.first() {
+                if first.get("ProcessName").is_some() {
+                    return ImportSource::ThreadPilot;
+                }
+                if first.get("process_name").is_some() {
+                    return ImportSource::ThreadLodgeJson;
+                }
+            }
+            return ImportSource::ThreadLodgeJson;
+        }
+    }
+    if raw.contains("DefaultPriorities=") || raw.contains("[ProcessDefaults]") {
+        ImportSource::ProcessLasso
+    } else if raw.contains(',') && raw.lines().count() >= 1 {
+        ImportSource::Csv
+    } else {
+        ImportSource::ThreadLodgeJson
+    }
+}
+
+pub fn import_rules_from_str(
+    source: ImportSource,
+    source_label: &str,
+    hint_path: &Path,
+    raw: &str,
     include_disabled: bool,
     replace: bool,
 ) -> Result<ImportSummary> {
-    let raw = fs::read_to_string(source_path)
-        .with_context(|| format!("Failed to read {}", source_path.display()))?;
-    let tp_rules: Vec<TpRule> = serde_json::from_str(&raw)
-        .with_context(|| format!("Failed to parse ThreadPilot rules at {}", source_path.display()))?;
+    let resolved = match source {
+        ImportSource::Auto => detect_import_source(hint_path, raw),
+        other => other,
+    };
 
-    let backup_path = export_backup(Some("pre_tp_import"))?;
+    let (parsed, total_in_source, warnings) = match resolved {
+        ImportSource::ThreadPilot => {
+            let (r, t) = parse_threadpilot_str(raw)?;
+            (r, t, Vec::new())
+        }
+        ImportSource::ProcessLasso => parse_process_lasso_ini_str(raw)?,
+        ImportSource::ThreadLodgeJson => {
+            let (r, t) = parse_threadlodge_json_str(raw)?;
+            (r, t, Vec::new())
+        }
+        ImportSource::Csv => parse_csv_rules_str(raw)?,
+        ImportSource::Auto => unreachable!(),
+    };
+
+    let backup_label = match resolved {
+        ImportSource::ThreadPilot => "pre_tp_import",
+        ImportSource::ProcessLasso => "pre_pl_import",
+        ImportSource::ThreadLodgeJson => "pre_json_import",
+        ImportSource::Csv => "pre_csv_import",
+        ImportSource::Auto => "pre_import",
+    };
+    let backup_path = export_backup(Some(backup_label))?;
     let mut cfg = if replace {
         let existing = load_config().unwrap_or_default();
         Config {
@@ -1110,94 +1843,54 @@ pub fn import_threadpilot_rules(
 
     let mut imported = 0usize;
     let mut skipped_disabled = 0usize;
-
-    for r in &tp_rules {
-        let enabled = r.is_enabled.unwrap_or(true);
-        if !enabled && !include_disabled {
+    for mut r in parsed {
+        if !r.enabled && !include_disabled {
             skipped_disabled += 1;
             continue;
         }
-        let proc_norm = normalize_proc_name(&r.process_name);
-        let id = r
-            .id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("tp_{proc_norm}"));
-        let priority = if r.apply_priority_on_start.unwrap_or(true) {
-            r.priority.and_then(PriorityClass::from_win32)
-        } else {
-            None
-        };
-        let affinity_mask = if r.apply_affinity_on_start.unwrap_or(false) {
-            r.legacy_affinity_mask.filter(|&m| m > 0)
-        } else {
-            None
-        };
-        let io_priority = if r.apply_io_priority_on_start.unwrap_or(false) {
-            r.io_priority.and_then(IoPriority::from_win32)
-        } else {
-            None
-        };
-        let memory_priority = if r.apply_memory_priority_on_start.unwrap_or(false) {
-            r.memory_priority.and_then(MemoryPriority::from_win32)
-        } else {
-            None
-        };
-        let efficiency_mode = if r.apply_efficiency_mode_on_start.unwrap_or(false) {
-            r.efficiency_mode
-        } else {
-            None
-        };
-
-        let new_rule = Rule {
-            id: id.clone(),
-            name: r.name.clone().unwrap_or_else(|| format!("{proc_norm} rule")),
-            process_name: proc_norm.clone(),
-            executable_path: r.executable_path.clone(),
-            enabled,
-            priority,
-            affinity_mask,
-            cpu_sets: None,
-            cpu_preset: None,
-            cpu_cap_pct: None,
-            ideal_processor: None,
-            io_priority,
-            memory_priority,
-            page_priority: None,
-            gpu_priority: None,
-            efficiency_mode,
-            power_plan_guid: None,
-            instance_balancer: None,
-            inherit_children: None,
-            keep_awake: None,
-            pinned: None,
-            watchdog: None,
-            watchdog_args: None,
-            disallowed: None,
-            description: r.description.clone(),
-            updated_at: Utc::now(),
-        };
-
-        if let Some(slot) = cfg
-            .rules
-            .iter_mut()
-            .find(|x| x.normalized_process_name() == proc_norm && x.executable_path == new_rule.executable_path)
-        {
-            *slot = new_rule;
-        } else {
-            cfg.rules.push(new_rule);
+        r.process_name = normalize_proc_name(&r.process_name);
+        if r.process_name.is_empty() {
+            continue;
         }
+        if r.id.trim().is_empty() {
+            r.id = make_rule_id(&r.process_name);
+        }
+        r.updated_at = Utc::now();
+        upsert_rule(&mut cfg.rules, r);
         imported += 1;
     }
 
     save_config(&mut cfg)?;
     Ok(ImportSummary {
-        source: source_path.to_string_lossy().into_owned(),
-        total_in_source: tp_rules.len(),
+        source: source_label.to_string(),
+        format_detected: resolved.label().to_string(),
+        total_in_source,
         imported,
         skipped_disabled,
         backup_created: backup_path.to_string_lossy().into_owned(),
+        warnings,
     })
+}
+
+pub fn import_rules(
+    source: ImportSource,
+    source_path: &Path,
+    include_disabled: bool,
+    replace: bool,
+) -> Result<ImportSummary> {
+    let bytes = fs::read(source_path)
+        .with_context(|| format!("Failed to read {}", source_path.display()))?;
+    let raw = decode_text_bytes(&bytes);
+    let label = source_path.to_string_lossy().into_owned();
+    import_rules_from_str(source, &label, source_path, &raw, include_disabled, replace)
+}
+
+pub fn import_threadpilot_rules(
+    source_path: &Path,
+    include_disabled: bool,
+    replace: bool,
+) -> Result<ImportSummary> {
+    import_rules(ImportSource::ThreadPilot, source_path, include_disabled, replace)
 }
 
 pub fn make_rule_id(process_name: &str) -> String {
@@ -1284,5 +1977,73 @@ mod tests {
         assert!(wildcard_match("node?", "node1"));
         assert!(!wildcard_match("node?", "node12"));
         assert!(wildcard_match("chrome", "chrome"));
+    }
+
+    #[test]
+    fn parses_gpu_preference_strings() {
+        assert_eq!(GpuPreference::parse_loose("auto").unwrap(), GpuPreference::Auto);
+        assert_eq!(GpuPreference::parse_loose("iGPU").unwrap(), GpuPreference::PowerSaving);
+        assert_eq!(GpuPreference::parse_loose("high-performance").unwrap(), GpuPreference::HighPerformance);
+        assert_eq!(GpuPreference::HighPerformance.to_pref_num(), 2);
+    }
+
+    #[test]
+    fn parses_process_lasso_ini_rules() {
+        let ini = r#"
+[ProcessDefaults]
+DefaultPriorities=chrome.exe,below normal,game.exe,high
+DefaultAffinitiesEx=game.exe,0,0-3;4-5
+IOPriorities=chrome.exe,low
+MemoryPriorities=chrome.exe,below normal
+EfficiencyModes=chrome.exe,1
+DisallowedProcesses=telemetry.exe
+"#;
+        let (rules, total, _warnings) = parse_process_lasso_ini_str(ini).unwrap();
+        assert_eq!(total, 3);
+        let chrome = rules.iter().find(|r| r.process_name == "chrome").unwrap();
+        assert_eq!(chrome.priority, Some(PriorityClass::BelowNormal));
+        assert_eq!(chrome.io_priority, Some(IoPriority::Low));
+        assert_eq!(chrome.memory_priority, Some(MemoryPriority::BelowNormal));
+        assert_eq!(chrome.efficiency_mode, Some(true));
+        let game = rules.iter().find(|r| r.process_name == "game").unwrap();
+        assert_eq!(game.priority, Some(PriorityClass::High));
+        assert_eq!(game.affinity_mask, Some(0b11_1111));
+        let tel = rules.iter().find(|r| r.process_name == "telemetry").unwrap();
+        assert_eq!(tel.disallowed, Some(true));
+    }
+
+    #[test]
+    fn parses_csv_rules_with_headers() {
+        let csv = "process_name,priority,io_priority,memory_priority,efficiency_mode,gpu_preference,enabled,description\n\
+                   \"Code.exe\",above_normal,high,normal,false,high_performance,true,\"Editor rule\"\n\
+                   discord.exe,below_normal,low,below_normal,true,igpu,false,Background\n";
+        let (rules, total, warnings) = parse_csv_rules_str(csv).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(total, 2);
+        assert_eq!(rules[0].process_name, "code");
+        assert_eq!(rules[0].priority, Some(PriorityClass::AboveNormal));
+        assert_eq!(rules[0].gpu_preference, Some(GpuPreference::HighPerformance));
+        assert_eq!(rules[0].description.as_deref(), Some("Editor rule"));
+        assert!(!rules[1].enabled);
+        assert_eq!(rules[1].efficiency_mode, Some(true));
+        assert_eq!(rules[1].gpu_preference, Some(GpuPreference::PowerSaving));
+    }
+
+    #[test]
+    fn detects_import_source_formats() {
+        assert_eq!(detect_import_source(Path::new("prolasso.ini"), ""), ImportSource::ProcessLasso);
+        assert_eq!(detect_import_source(Path::new("rules.csv"), ""), ImportSource::Csv);
+        assert_eq!(
+            detect_import_source(Path::new("x.json"), r#"[{"ProcessName":"foo.exe"}]"#),
+            ImportSource::ThreadPilot
+        );
+        assert_eq!(
+            detect_import_source(Path::new("x.json"), r#"[{"process_name":"foo"}]"#),
+            ImportSource::ThreadLodgeJson
+        );
+        assert_eq!(
+            detect_import_source(Path::new("x.json"), r#"{"schema_version":1,"rules":[]}"#),
+            ImportSource::ThreadLodgeJson
+        );
     }
 }

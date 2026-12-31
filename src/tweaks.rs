@@ -18,25 +18,11 @@ mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use crate::win::RegCreateKeyExW;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD,
         REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegCreateKeyExW(
-            h_key: HKEY,
-            lp_sub_key: *const u16,
-            reserved: u32,
-            lp_class: *const u16,
-            dw_options: u32,
-            sam_desired: u32,
-            lp_security_attributes: *const std::ffi::c_void,
-            phk_result: *mut HKEY,
-            lpdw_disposition: *mut u32,
-        ) -> i32;
-    }
 
     const SPI_GETMOUSE: u32 = 0x0003;
     const SPI_SETMOUSE: u32 = 0x0004;

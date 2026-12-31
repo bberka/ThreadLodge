@@ -1,19 +1,32 @@
 use crate::autostart;
 use crate::config::{
-    BackupEntry, Config, CpuPreset, DaemonSettings, GameBoostMode, GpuPriority, IoPriority,
-    MemoryPriority, PresetKind, PriorityClass, Rule, StartPage, UpdateSpeed, apply_preset,
-    config_path, default_threadpilot_rules_path, export_backup, import_threadpilot_rules,
-    list_backups, load_config, make_rule_id, normalize_proc_name, parse_cpu_sets, restore_backup,
-    save_config,
+    BackupEntry, Config, CpuPreset, DaemonSettings, GameBoostMode, GpuPreference, GpuPriority,
+    ImportSource, IoPriority, MemoryPriority, PresetKind, PriorityClass, Rule, StartPage,
+    UpdateSpeed, apply_preset, config_path, default_process_lasso_path,
+    default_threadpilot_rules_path, delete_backup, export_backup, import_rules,
+    import_rules_from_str, list_backups, load_config, make_rule_id, normalize_proc_name,
+    parse_cpu_sets, restore_backup, save_config,
 };
 use crate::engine::apply_pass;
-use crate::power::{PowerPlan, list_power_plans, set_active_plan};
+use crate::hotkeys::{HotkeyAction, HotkeyManager};
+use crate::power::{
+    PowerPlan, activate_anti_stutter_plan, list_power_plans, restore_anti_stutter_plan,
+    set_active_plan,
+};
 use crate::runtime::{RuntimeEngine, SchedulerMode};
+use crate::sensors::{SensorMonitor, SensorSnapshot};
+use crate::startup::{
+    StartupEntry, delete_startup_entry, list_startup_entries, set_startup_enabled,
+};
 use crate::telemetry::{clear_usage_log, prune_usage_log, summarize_usage, telemetry_status};
 use crate::tweaks::{TweakItem, list_tweaks, open_uri, set_tweak};
 use crate::win::{
-    ProcessEntry, foreground_pid, memory_status, set_process_eco_mode, set_process_priority,
-    show_own_window, standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
+    MemoryCleanAction, MemoryStatus, ProcessEntry, StandbyInfo, SystemStats, TimerResInfo,
+    foreground_pid, is_elevated, memory_status, open_file_location, pick_open_file,
+    relaunch_elevated, restart_process, run_memory_clean, set_app_gpu_preference,
+    set_process_cpu_set_ids, set_process_eco_mode, set_process_ignore_timer_res,
+    set_process_priority, show_own_window, standby_memory_info, system_stats,
+    terminate_process_tree, terminate_process_verified, timer_resolution_ms, trim_working_set,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -22,8 +35,8 @@ use eframe::egui::{
     FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2, pos2,
 };
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -81,6 +94,7 @@ enum Tab {
     ProBalance,
     PowerGame,
     Tweaks,
+    Startup,
     Telemetry,
     Backups,
     Settings,
@@ -90,6 +104,11 @@ enum Tab {
 enum ProcSort {
     Pid,
     Cpu,
+    Gpu,
+    Vram,
+    Io,
+    Faults,
+    Handles,
     PrivateMem,
     WorkingSet,
     Threads,
@@ -141,6 +160,8 @@ struct RuleDraft {
     ideal_processor: String,
     page_priority: Option<u32>,
     gpu_priority: Option<GpuPriority>,
+    gpu_preference: Option<GpuPreference>,
+    keep_precise_timers: Option<bool>,
     efficiency_mode: bool,
     power_plan_guid: Option<String>,
     instance_balancer: bool,
@@ -174,6 +195,8 @@ impl RuleDraft {
             ideal_processor: r.ideal_processor.map(|c| c.to_string()).unwrap_or_default(),
             page_priority: r.page_priority,
             gpu_priority: r.gpu_priority,
+            gpu_preference: r.gpu_preference,
+            keep_precise_timers: r.keep_precise_timers,
             efficiency_mode: r.efficiency_mode.unwrap_or(false),
             power_plan_guid: r.power_plan_guid.clone(),
             instance_balancer: r.instance_balancer.unwrap_or(false),
@@ -247,6 +270,8 @@ impl RuleDraft {
             memory_priority: self.memory_priority,
             page_priority: self.page_priority,
             gpu_priority: self.gpu_priority,
+            gpu_preference: self.gpu_preference,
+            keep_precise_timers: self.keep_precise_timers,
             efficiency_mode: self.efficiency_mode.then_some(true),
             power_plan_guid: self.power_plan_guid.clone().filter(|s| !s.is_empty()),
             instance_balancer: self.instance_balancer.then_some(true),
@@ -271,8 +296,10 @@ struct ThreadLodgeApp {
     backups: Vec<BackupEntry>,
     power_plans: Vec<PowerPlan>,
     tweaks: Vec<TweakItem>,
+    startup_entries: Vec<StartupEntry>,
     cpu_history: VecDeque<f32>,
     mem_history: VecDeque<f32>,
+    gpu_history: VecDeque<f32>,
     proc_filter: String,
     rule_filter: String,
     proc_sort: ProcSort,
@@ -303,16 +330,76 @@ struct ThreadLodgeApp {
     rt: RuntimeEngine,
     last_guard_tick: Instant,
     last_proc_refresh: Instant,
+    cached_mem: MemoryStatus,
+    cached_standby: Option<StandbyInfo>,
+    cached_timer: Option<TimerResInfo>,
+    cached_stats: SystemStats,
+    cached_sensors: SensorSnapshot,
+    diag_shared: Arc<Mutex<DiagSnapshot>>,
+    diag_tab: Arc<AtomicU8>,
+    diag_force: Arc<AtomicBool>,
+    diag_seq: u64,
+    window_visible: Arc<AtomicBool>,
+    heartbeat_stop: Arc<AtomicBool>,
     dirty: bool,
     autostart_on: bool,
+    admin_autostart_on: bool,
     registered: bool,
     quitting: bool,
     start_minimized_pending: bool,
     last_always_on_top: bool,
     last_low_impact: bool,
     pending_eco: Option<(u32, String, bool)>,
-    confirm_reset_settings: bool,
+    pending_kill: Option<(u32, u64, String, bool)>,
+    pending_restart: Option<(u32, u64, String, String)>,
+    import_dialog: Option<ImportDialog>,
+    confirm_action: Option<ConfirmAction>,
+    elevation_dialog: Option<ElevationDialog>,
+    hotkeys: Option<HotkeyManager>,
+    hotkeys_failed: bool,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: Receiver<BgResult>,
+    bg_busy: bool,
+    is_admin: bool,
     tray: Option<TrayHandle>,
+}
+
+#[derive(Clone)]
+struct DiagSnapshot {
+    seq: u64,
+    mem: MemoryStatus,
+    standby: Option<StandbyInfo>,
+    timer: Option<TimerResInfo>,
+    stats: SystemStats,
+    sensors: SensorSnapshot,
+}
+
+enum ConfirmAction {
+    DeleteRule(String, String),
+    DeleteStartup(usize, String),
+    DeleteBackup(String),
+    RestoreBackup(String),
+    ClearUsageLog,
+    UnregisterApp,
+    ResetSettings,
+    MemoryClean(MemoryCleanAction),
+}
+
+struct ElevationDialog {
+    title: String,
+    reason: String,
+    ps_script: String,
+}
+
+struct ImportDialog {
+    source: ImportSource,
+    path: String,
+    paste_mode: bool,
+    paste_text: String,
+    include_disabled: bool,
+    replace: bool,
+    error: Option<String>,
+    picking: bool,
 }
 
 struct TrayHandle {
@@ -632,6 +719,10 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, tab: Tab, color: Color32) {
             painter.line_segment([pos2(c.x - 5.5, c.y + 3.5), pos2(c.x + 5.5, c.y + 3.5)], s);
             painter.circle_filled(pos2(c.x + 2.5, c.y + 3.5), 2.1, color);
         }
+        Tab::Startup => {
+            painter.circle_stroke(c, 5.0, s);
+            painter.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y - 1.0)], s);
+        }
         Tab::Telemetry => {
             for (dx, h) in [(-4.5_f32, 4.0_f32), (0.0, 9.0), (4.5, 6.5)] {
                 let r = Rect::from_min_max(
@@ -819,6 +910,25 @@ fn secondary_btn(ui: &mut egui::Ui, label: &str) -> bool {
         TEXT_PRIMARY,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn secondary_btn_tip(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
+    let size = Vec2::new(galley.size().x + 24.0, INPUT_H);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (bg, border) = if resp.hovered() {
+        (BG_HOVER, Color32::from_rgb(0x55, 0x55, 0x55))
+    } else {
+        (BG_BTN, BORDER_INPUT)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    ui.painter().galley(
+        pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT_PRIMARY,
+    );
+    resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 fn danger_btn(ui: &mut egui::Ui, label: &str) -> bool {
@@ -1354,11 +1464,25 @@ fn responsive_slider_u32(ui: &mut egui::Ui, val: &mut u32, range: std::ops::Rang
     ui.add(egui::Slider::new(val, range)).changed()
 }
 
+enum BgResult {
+    RestartDone(String, Result<(), String>),
+    MemoryCleanDone(MemoryCleanAction, Result<f64, String>),
+    AntiStutterActivated(Result<(Option<String>, PowerPlan), String>),
+    AntiStutterRestored(Result<Option<String>, String>),
+    ImportFilePicked(Option<String>),
+}
+
 enum ProcAction {
     AddRule(String),
     Trim(u32, String),
     Eco(u32, String, bool),
     Priority(u32, String, PriorityClass),
+    CpuPreset(u32, String, CpuPreset),
+    GpuPref(u32, String, String, GpuPreference),
+    KeepTimers(u32, String, bool),
+    OpenLocation(String),
+    Restart(u32, u64, String, String),
+    Kill(u32, u64, String, bool), // bool = kill tree
     AddGame(String),
     AddPbExcl(String),
     AddDeny(String),
@@ -1368,9 +1492,12 @@ enum ProcAction {
 fn render_process_menu(
     ui: &mut egui::Ui,
     pid: u32,
+    creation_time_100ns: u64,
     name: &str,
     norm: &str,
     title: Option<&str>,
+    exe_path: Option<&str>,
+    l3_groups: &[u8],
     action: &mut Option<ProcAction>,
     close_on_pick: bool,
 ) {
@@ -1384,6 +1511,10 @@ fn render_process_menu(
     }
     if menu_checkbox(ui, false, "Enable EcoQoS") {
         *action = Some(ProcAction::Eco(pid, name.to_string(), true));
+        if close_on_pick { ui.close_menu(); }
+    }
+    if menu_item_icon(ui, Some(MenuIcon::Power), "Keep Precise Timers (BG)", false) {
+        *action = Some(ProcAction::KeepTimers(pid, name.to_string(), true));
         if close_on_pick { ui.close_menu(); }
     }
     ui.separator();
@@ -1402,6 +1533,38 @@ fn render_process_menu(
             }
         }
     });
+    menu_submenu(ui, MenuIcon::Priority, "Set CPU Preset", |ui| {
+        for preset in [CpuPreset::All, CpuPreset::PCores, CpuPreset::ECores, CpuPreset::NoSmt] {
+            if menu_item_icon(ui, None, &preset.label(), false) {
+                *action = Some(ProcAction::CpuPreset(pid, name.to_string(), preset));
+                ui.memory_mut(|m| m.close_popup());
+                if close_on_pick { ui.close_menu(); }
+            }
+        }
+        for g in l3_groups {
+            let preset = CpuPreset::L3Group(*g);
+            if menu_item_icon(ui, None, &preset.label(), false) {
+                *action = Some(ProcAction::CpuPreset(pid, name.to_string(), preset));
+                ui.memory_mut(|m| m.close_popup());
+                if close_on_pick { ui.close_menu(); }
+            }
+        }
+    });
+    if let Some(exe) = exe_path {
+        menu_submenu(ui, MenuIcon::Power, "GPU Preference", |ui| {
+            for pref in [
+                GpuPreference::Auto,
+                GpuPreference::PowerSaving,
+                GpuPreference::HighPerformance,
+            ] {
+                if menu_item_icon(ui, None, pref.label(), false) {
+                    *action = Some(ProcAction::GpuPref(pid, name.to_string(), exe.to_string(), pref));
+                    ui.memory_mut(|m| m.close_popup());
+                    if close_on_pick { ui.close_menu(); }
+                }
+            }
+        });
+    }
     menu_submenu(ui, MenuIcon::List, "Add to List", |ui| {
         if menu_item_icon(ui, None, "Game Mode List", false) {
             *action = Some(ProcAction::AddGame(norm.to_string()));
@@ -1419,6 +1582,17 @@ fn render_process_menu(
             if close_on_pick { ui.close_menu(); }
         }
     });
+    if let Some(exe) = exe_path {
+        ui.separator();
+        if menu_item_icon(ui, Some(MenuIcon::List), "Open File Location", false) {
+            *action = Some(ProcAction::OpenLocation(exe.to_string()));
+            if close_on_pick { ui.close_menu(); }
+        }
+        if menu_item_icon(ui, Some(MenuIcon::Restore), "Restart Process", false) {
+            *action = Some(ProcAction::Restart(pid, creation_time_100ns, name.to_string(), exe.to_string()));
+            if close_on_pick { ui.close_menu(); }
+        }
+    }
     ui.separator();
     menu_submenu(ui, MenuIcon::Copy, "Copy", |ui| {
         if menu_item_icon(ui, None, "Copy PID", false) {
@@ -1438,7 +1612,23 @@ fn render_process_menu(
                 if close_on_pick { ui.close_menu(); }
             }
         }
+        if let Some(exe) = exe_path {
+            if menu_item_icon(ui, None, "Copy Full Path", false) {
+                *action = Some(ProcAction::CopyText(exe.to_string()));
+                ui.memory_mut(|m| m.close_popup());
+                if close_on_pick { ui.close_menu(); }
+            }
+        }
     });
+    ui.separator();
+    if menu_item_icon(ui, Some(MenuIcon::Trash), "End Process", true) {
+        *action = Some(ProcAction::Kill(pid, creation_time_100ns, name.to_string(), false));
+        if close_on_pick { ui.close_menu(); }
+    }
+    if menu_item_icon(ui, Some(MenuIcon::Trash), "End Process Tree", true) {
+        *action = Some(ProcAction::Kill(pid, creation_time_100ns, name.to_string(), true));
+        if close_on_pick { ui.close_menu(); }
+    }
 }
 
 impl ThreadLodgeApp {
@@ -1449,7 +1639,23 @@ impl ThreadLodgeApp {
         let backups = list_backups().unwrap_or_default();
         let power_plans = list_power_plans();
         let tweaks = list_tweaks();
+        let startup_entries = list_startup_entries();
+        let is_admin = is_elevated();
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let (hotkeys, hotkeys_failed, init_status) = if cfg.settings.hotkeys_enabled {
+            let ctx_hk = ctx.clone();
+            let hk = HotkeyManager::start(move || ctx_hk.request_repaint());
+            let summary = hk.status.summary();
+            if hk.status.any_ok() {
+                (Some(hk), false, summary)
+            } else {
+                (None, true, summary)
+            }
+        } else {
+            (None, false, "Ready — zero WMI".into())
+        };
         let autostart_on = autostart::status().enabled;
+        let admin_autostart_on = autostart::admin_status().enabled;
         let registered = autostart::is_registered();
         let tray = build_tray(start_guard, &cfg, ctx);
         let initial_tab = match cfg.settings.default_start_page {
@@ -1464,6 +1670,89 @@ impl ThreadLodgeApp {
             StartPage::Settings => Tab::Settings,
         };
         let init_top = cfg.settings.always_on_top;
+        let cached_mem = memory_status();
+        let cached_standby = standby_memory_info();
+        let cached_timer = timer_resolution_ms();
+        let cached_stats = system_stats();
+        let cached_sensors = SensorSnapshot::default();
+        let init_tab_code = match initial_tab {
+            Tab::Performance => 1u8,
+            Tab::ProBalance => 2u8,
+            _ => 0u8,
+        };
+        let diag_shared = Arc::new(Mutex::new(DiagSnapshot {
+            seq: 0,
+            mem: cached_mem.clone(),
+            standby: cached_standby.clone(),
+            timer: cached_timer.clone(),
+            stats: cached_stats.clone(),
+            sensors: cached_sensors.clone(),
+        }));
+        let diag_tab = Arc::new(AtomicU8::new(init_tab_code));
+        let diag_force = Arc::new(AtomicBool::new(true));
+        let window_visible = Arc::new(AtomicBool::new(!start_minimized));
+        let heartbeat_stop = Arc::new(AtomicBool::new(false));
+        {
+            let hb_vis = Arc::clone(&window_visible);
+            let hb_stop = Arc::clone(&heartbeat_stop);
+            let hb_shared = Arc::clone(&diag_shared);
+            let hb_tab = Arc::clone(&diag_tab);
+            let hb_force = Arc::clone(&diag_force);
+            let hb_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("tl-telemetry".into())
+                .spawn(move || {
+                    let mut mon = SensorMonitor::new();
+                    let mut last_sample = Instant::now() - Duration::from_secs(10);
+                    let mut seq = 0u64;
+                    while !hb_stop.load(Ordering::Relaxed) {
+                        let visible = hb_vis.load(Ordering::Relaxed);
+                        let force = hb_force.swap(false, Ordering::Relaxed);
+                        if visible && (force || last_sample.elapsed() >= Duration::from_millis(2000)) {
+                            let tab_code = hb_tab.load(Ordering::Relaxed);
+                            let stats = system_stats();
+                            let (mem, standby, timer, sensors) = match tab_code {
+                                1 => (
+                                    memory_status(),
+                                    standby_memory_info(),
+                                    timer_resolution_ms(),
+                                    mon.sample(),
+                                ),
+                                2 => (
+                                    memory_status(),
+                                    standby_memory_info(),
+                                    None,
+                                    SensorSnapshot::default(),
+                                ),
+                                _ => (
+                                    MemoryStatus { load_pct: 0, total_mb: 0.0, avail_mb: 0.0 },
+                                    None,
+                                    None,
+                                    SensorSnapshot::default(),
+                                ),
+                            };
+                            seq += 1;
+                            if let Ok(mut guard) = hb_shared.lock() {
+                                guard.seq = seq;
+                                guard.stats = stats;
+                                if tab_code == 1 || tab_code == 2 {
+                                    guard.mem = mem;
+                                    guard.standby = standby;
+                                }
+                                if tab_code == 1 {
+                                    guard.timer = timer;
+                                    guard.sensors = sensors;
+                                }
+                            }
+                            last_sample = Instant::now();
+                            hb_ctx.request_repaint();
+                        } else if visible {
+                            hb_ctx.request_repaint();
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                });
+        }
         Self {
             tab: initial_tab,
             cfg,
@@ -1471,8 +1760,10 @@ impl ThreadLodgeApp {
             backups,
             power_plans,
             tweaks,
+            startup_entries,
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             mem_history: VecDeque::with_capacity(HISTORY_LEN),
+            gpu_history: VecDeque::with_capacity(HISTORY_LEN),
             proc_filter: String::new(),
             rule_filter: String::new(),
             proc_sort: ProcSort::Cpu,
@@ -1495,20 +1786,42 @@ impl ThreadLodgeApp {
             pb_excl_add: String::new(),
             game_add: String::new(),
             backup_label: String::new(),
-            status_line: "Ready — zero WMI".into(),
+            status_line: init_status,
             guard_enabled: start_guard,
             rt,
             last_guard_tick: Instant::now() - Duration::from_secs(10),
             last_proc_refresh: Instant::now(),
+            cached_mem,
+            cached_standby,
+            cached_timer,
+            cached_stats,
+            cached_sensors,
+            diag_shared,
+            diag_tab,
+            diag_force,
+            diag_seq: 0,
+            window_visible,
+            heartbeat_stop,
             dirty: false,
             autostart_on,
+            admin_autostart_on,
             registered,
             quitting: false,
             start_minimized_pending: start_minimized,
             last_always_on_top: !init_top,
             last_low_impact: false,
             pending_eco: None,
-            confirm_reset_settings: false,
+            pending_kill: None,
+            pending_restart: None,
+            import_dialog: None,
+            confirm_action: None,
+            elevation_dialog: None,
+            hotkeys,
+            hotkeys_failed,
+            bg_tx,
+            bg_rx,
+            bg_busy: false,
+            is_admin,
             tray,
         }
     }
@@ -1593,6 +1906,74 @@ impl ThreadLodgeApp {
         self.power_plans = list_power_plans();
     }
 
+    fn refresh_diag(&mut self, force: bool) {
+        let tab_code = match self.tab {
+            Tab::Performance => 1u8,
+            Tab::ProBalance => 2u8,
+            _ => 0u8,
+        };
+        self.diag_tab.store(tab_code, Ordering::Relaxed);
+        if force {
+            self.diag_force.store(true, Ordering::Relaxed);
+        }
+        // Non-blocking snapshot pull from tl-telemetry background worker:
+        // zero syscalls on mouse move, guaranteed updates on a 2s timer.
+        if let Ok(guard) = self.diag_shared.try_lock()
+            && guard.seq != self.diag_seq
+        {
+            self.diag_seq = guard.seq;
+            self.cached_stats = guard.stats.clone();
+            if tab_code == 1 || tab_code == 2 {
+                self.cached_mem = guard.mem.clone();
+                self.cached_standby = guard.standby.clone();
+            }
+            if tab_code == 1 {
+                self.cached_timer = guard.timer.clone();
+                self.cached_sensors = guard.sensors.clone();
+                if self.cached_sensors.gpu_available {
+                    self.gpu_history.push_back(self.cached_sensors.gpu_util_pct);
+                    if self.gpu_history.len() > HISTORY_LEN {
+                        self.gpu_history.pop_front();
+                    }
+                }
+            }
+        }
+    }
+
+    fn require_admin_prompt(&mut self, title: &str, reason: &str, ps_script: String) {
+        self.elevation_dialog = Some(ElevationDialog {
+            title: title.to_string(),
+            reason: reason.to_string(),
+            ps_script,
+        });
+    }
+
+    fn open_import_dialog(&mut self, initial_source: Option<ImportSource>) {
+        let source = initial_source.unwrap_or_else(|| {
+            if default_threadpilot_rules_path().is_some() {
+                ImportSource::ThreadPilot
+            } else if default_process_lasso_path().is_some() {
+                ImportSource::ProcessLasso
+            } else {
+                ImportSource::Auto
+            }
+        });
+        let path = source
+            .default_path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.import_dialog = Some(ImportDialog {
+            source,
+            path,
+            paste_mode: false,
+            paste_text: String::new(),
+            include_disabled: true,
+            replace: false,
+            error: None,
+            picking: false,
+        });
+    }
+
     fn nav_item(&mut self, ui: &mut egui::Ui, target: Tab, label: &str) {
         let selected = self.tab == target;
         let text_col = if selected { TEXT_PRIMARY } else { TEXT_SECONDARY };
@@ -1628,8 +2009,12 @@ impl ThreadLodgeApp {
                 self.refresh_power_plans();
             } else if target == Tab::Tweaks {
                 self.tweaks = list_tweaks();
+            } else if target == Tab::Startup {
+                self.startup_entries = list_startup_entries();
             } else if target == Tab::Backups {
                 self.refresh_backups();
+            } else if matches!(target, Tab::Performance | Tab::ProBalance) {
+                self.refresh_diag(true);
             }
         }
     }
@@ -1637,13 +2022,15 @@ impl ThreadLodgeApp {
 
 impl eframe::App for ThreadLodgeApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.rt.shutdown(self.cfg.settings.reset_changes_on_exit);
+        self.heartbeat_stop.store(true, Ordering::Relaxed);
+        self.rt.shutdown(&mut self.cfg);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.start_minimized_pending {
             self.start_minimized_pending = false;
             if self.tray.is_some() {
+                self.window_visible.store(false, Ordering::Relaxed);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
@@ -1660,6 +2047,7 @@ impl eframe::App for ThreadLodgeApp {
         }
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized && self.cfg.settings.hide_when_minimized && self.tray.is_some() {
+            self.window_visible.store(false, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         let want_low_impact = self.cfg.settings.low_impact_in_background
@@ -1679,8 +2067,131 @@ impl eframe::App for ThreadLodgeApp {
             && self.cfg.settings.minimize_to_tray_on_close
             && self.tray.is_some()
         {
+            self.window_visible.store(false, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Drain background worker results (restart, memory clean, power plan ops, file picker).
+        while let Ok(res) = self.bg_rx.try_recv() {
+            match res {
+                BgResult::ImportFilePicked(picked) => {
+                    if let Some(dlg) = self.import_dialog.as_mut() {
+                        dlg.picking = false;
+                        if let Some(p) = picked {
+                            dlg.path = p;
+                            dlg.error = None;
+                        }
+                    }
+                }
+                BgResult::RestartDone(name, Ok(())) => {
+                    self.bg_busy = false;
+                    self.status_line = format!("Restarted {name}");
+                    self.refresh_procs();
+                }
+                BgResult::RestartDone(_name, Err(e)) => {
+                    self.bg_busy = false;
+                    self.status_line = format!("Restart failed: {e}");
+                }
+                BgResult::MemoryCleanDone(act, Ok(mb)) => {
+                    self.bg_busy = false;
+                    self.status_line = format!("{}: +{mb:.1} MB available", act.label());
+                    self.refresh_diag(true);
+                }
+                BgResult::MemoryCleanDone(_act, Err(e)) => {
+                    self.bg_busy = false;
+                    self.status_line = format!("Memory tool error: {e}");
+                }
+                BgResult::AntiStutterActivated(Ok((prev, p))) => {
+                    self.bg_busy = false;
+                    self.cfg.settings.anti_stutter_owned_guid = Some(p.guid.clone());
+                    if self.cfg.settings.anti_stutter_prev_guid.is_none() {
+                        self.cfg.settings.anti_stutter_prev_guid = prev;
+                    }
+                    let _ = save_config(&mut self.cfg);
+                    self.status_line = format!("Activated {} (EPP=0, Boost=2, ParkingMin=100%)", p.name);
+                    self.refresh_power_plans();
+                }
+                BgResult::AntiStutterActivated(Err(e)) => {
+                    self.bg_busy = false;
+                    self.status_line = format!("Anti-Stutter plan error: {e}");
+                }
+                BgResult::AntiStutterRestored(Ok(name)) => {
+                    self.bg_busy = false;
+                    self.cfg.settings.anti_stutter_prev_guid = None;
+                    self.cfg.settings.anti_stutter_owned_guid = None;
+                    let _ = save_config(&mut self.cfg);
+                    self.status_line = match name {
+                        Some(n) => format!("Restored power plan: {n}"),
+                        None => "Previous power plan already active".into(),
+                    };
+                    self.refresh_power_plans();
+                }
+                BgResult::AntiStutterRestored(Err(e)) => {
+                    self.bg_busy = false;
+                    self.status_line = format!("Restore plan error: {e}");
+                }
+            }
+        }
+
+        // Sync optional global hotkeys manager.
+        if self.cfg.settings.hotkeys_enabled && self.hotkeys.is_none() && !self.hotkeys_failed {
+            let ctx_hk = ctx.clone();
+            let hk = HotkeyManager::start(move || ctx_hk.request_repaint());
+            self.status_line = hk.status.summary();
+            if hk.status.any_ok() {
+                self.hotkeys = Some(hk);
+            } else {
+                self.hotkeys_failed = true;
+            }
+        } else if !self.cfg.settings.hotkeys_enabled {
+            if self.hotkeys.is_some() {
+                self.hotkeys = None;
+            }
+            self.hotkeys_failed = false;
+        }
+        if let Some(ref hk) = self.hotkeys
+            && !hk.is_alive()
+        {
+            self.hotkeys = None;
+            self.hotkeys_failed = true;
+            self.status_line = "Global hotkey listener stopped unexpectedly".into();
+        }
+        let mut hk_events = Vec::new();
+        if let Some(ref hk) = self.hotkeys {
+            while let Ok(a) = hk.rx.try_recv() {
+                hk_events.push(a);
+            }
+        }
+        for act in hk_events {
+            match act {
+                HotkeyAction::ToggleWindow => {
+                    let vis = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+                    if vis {
+                        self.window_visible.store(false, Ordering::Relaxed);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    } else {
+                        self.window_visible.store(true, Ordering::Relaxed);
+                        let _ = show_own_window("ThreadLodge");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                HotkeyAction::ToggleGuard => {
+                    self.guard_enabled = !self.guard_enabled;
+                    self.sync_tray();
+                    self.status_line = format!(
+                        "Auto-Apply {}",
+                        if self.guard_enabled { "enabled (hotkey)" } else { "paused (hotkey)" }
+                    );
+                }
+                HotkeyAction::ToggleGameMode => {
+                    self.cfg.game_mode.enabled = true;
+                    self.cfg.game_mode.manual_active = !self.cfg.game_mode.manual_active;
+                    self.save();
+                }
+            }
         }
 
         let mut tray_open = self
@@ -1711,10 +2222,12 @@ impl eframe::App for ThreadLodgeApp {
             }
         }
         if tray_open {
+            self.window_visible.store(true, Ordering::Relaxed);
             let _ = show_own_window("ThreadLodge");
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.refresh_diag(true);
         }
         for act in tray_actions {
             match act {
@@ -1768,8 +2281,9 @@ impl eframe::App for ThreadLodgeApp {
         {
             self.refresh_procs();
         }
+        self.refresh_diag(false);
         let repaint_ms = self.cfg.settings.update_speed.interval_ms().unwrap_or(1000);
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms.max(500)));
 
         // Top Fluent Header
         egui::TopBottomPanel::top("top_bar")
@@ -1846,7 +2360,8 @@ impl eframe::App for ThreadLodgeApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let stats = system_stats();
+                    let self_private_mb = self.cached_stats.self_private_mb;
+                    let logical_cpus = self.cached_stats.logical_cpus;
                     ui.label(RichText::new(&self.status_line).font(font_regular(12.0)).color(TEXT_SECONDARY));
                     if self.dirty {
                         ui.add_space(8.0);
@@ -1857,11 +2372,30 @@ impl eframe::App for ThreadLodgeApp {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (adm_lbl, adm_col) = if self.is_admin {
+                            ("Running with Admin", STATUS_GREEN)
+                        } else {
+                            ("Standard user (Elevate)", STATUS_AMBER)
+                        };
+                        let adm_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(adm_lbl).font(font_semibold(11.5)).color(adm_col),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if !self.is_admin && adm_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            self.require_admin_prompt(
+                                "Administrator Privileges",
+                                "Restart ThreadLodge as Administrator to unlock memory list tools, Anti-Stutter power plans, HKLM startup editing, and protected process controls.",
+                                autostart::admin_autostart_ps_command(None),
+                            );
+                        }
+                        ui.label(RichText::new("  |  ").font(font_regular(11.0)).color(TEXT_MUTED));
                         ui.label(
                             RichText::new(format!(
                                 "Self {:.2} MB private  |  {} CPUs  |  {} procs",
-                                stats.self_private_mb,
-                                stats.logical_cpus,
+                                self_private_mb,
+                                logical_cpus,
                                 self.procs.len()
                             ))
                             .font(font_regular(11.5))
@@ -1888,6 +2422,7 @@ impl eframe::App for ThreadLodgeApp {
                 self.nav_item(ui, Tab::ProBalance, "ProBalance & Trim");
                 self.nav_item(ui, Tab::PowerGame, "Power & Game");
                 self.nav_item(ui, Tab::Tweaks, "Tweaks");
+                self.nav_item(ui, Tab::Startup, "Startup Apps");
                 self.nav_item(ui, Tab::Telemetry, "Usage Log");
                 self.nav_item(ui, Tab::Backups, "Backups");
                 ui.add_space(8.0);
@@ -1905,6 +2440,7 @@ impl eframe::App for ThreadLodgeApp {
                 Tab::ProBalance => self.ui_probalance(ui),
                 Tab::PowerGame => self.ui_power_game(ui),
                 Tab::Tweaks => self.ui_tweaks(ui),
+                Tab::Startup => self.ui_startup(ui),
                 Tab::Telemetry => self.ui_telemetry(ui),
                 Tab::Backups => self.ui_backups(ui),
                 Tab::Settings => self.ui_settings(ui),
@@ -1953,24 +2489,25 @@ impl eframe::App for ThreadLodgeApp {
             }
         }
 
-        // Confirmation dialog for Reset All Settings.
-        if self.confirm_reset_settings {
+        // Confirmation dialog for End Process / End Process Tree.
+        if let Some((pid, ct, name, tree)) = self.pending_kill.clone() {
             let mut open = true;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("Reset Settings")
+            egui::Window::new(if tree { "End Process Tree" } else { "End Process" })
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(400.0, 130.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("Reset all app preferences, update speed, and window settings to defaults?");
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Your saved process rules and backups will be kept.").color(TEXT_SECONDARY).font(font_regular(12.0)));
+                    ui.label(format!(
+                        "Terminate {name} (PID {pid}){}? Unsaved work in that app may be lost.",
+                        if tree { " and all child processes" } else { "" }
+                    ));
                     ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger_btn(ui, "Reset Settings") {
+                        if danger_btn(ui, "Terminate") {
                             confirm = true;
                         }
                         if secondary_btn(ui, "Cancel") {
@@ -1979,12 +2516,530 @@ impl eframe::App for ThreadLodgeApp {
                     });
                 });
             if confirm {
-                self.cfg.settings = DaemonSettings::default();
-                self.save();
-                self.status_line = "Reset settings to defaults (rules preserved)".into();
-                self.confirm_reset_settings = false;
+                let res = if tree {
+                    terminate_process_tree(pid, ct, &self.procs)
+                        .map(|n| format!("Terminated {n} process(es) in tree for {name}"))
+                } else {
+                    terminate_process_verified(pid, ct)
+                        .map(|()| format!("Terminated {name} (PID {pid})"))
+                };
+                match res {
+                    Ok(msg) => {
+                        self.status_line = msg;
+                        self.refresh_procs();
+                    }
+                    Err(e) => self.status_line = format!("Terminate failed: {e}"),
+                }
+                self.pending_kill = None;
             } else if cancel || !open {
-                self.confirm_reset_settings = false;
+                self.pending_kill = None;
+            }
+        }
+
+        // Confirmation dialog for Restart Process.
+        if let Some((pid, ct, name, exe)) = self.pending_restart.clone() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Restart Process")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(400.0, 130.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(format!("Terminate and relaunch {name} (PID {pid})?"));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&exe).color(TEXT_MUTED).font(font_regular(11.5)));
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_btn(ui, "Restart") {
+                            confirm = true;
+                        }
+                        if secondary_btn(ui, "Cancel") {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                if self.bg_busy {
+                    self.status_line = "Another system action is still running...".into();
+                } else {
+                    self.bg_busy = true;
+                    self.status_line = format!("Restarting {name} (PID {pid})...");
+                    let tx = self.bg_tx.clone();
+                    let ctx_bg = ctx.clone();
+                    std::thread::spawn(move || {
+                        let res = restart_process(pid, ct, &exe).map_err(|e| e.to_string());
+                        let _ = tx.send(BgResult::RestartDone(name, res));
+                        ctx_bg.request_repaint();
+                    });
+                }
+                self.pending_restart = None;
+            } else if cancel || !open {
+                self.pending_restart = None;
+            }
+        }
+
+        // Import Rules modal dialog (ThreadPilot / Process Lasso / ThreadLodge JSON / CSV / Auto-detect).
+        if self.import_dialog.is_some() {
+            let mut open = true;
+            let mut do_import = false;
+            let mut do_cancel = false;
+            let mut do_browse = false;
+            let tp_path = default_threadpilot_rules_path();
+            let pl_path = default_process_lasso_path();
+            let latest_backup = self.backups.first().map(|b| b.path.clone()).or_else(|| {
+                list_backups().ok().and_then(|v| v.into_iter().next().map(|b| b.path))
+            });
+            if let Some(dlg) = self.import_dialog.as_mut() {
+                egui::Window::new("Import Rules")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .fixed_size(Vec2::new(560.0, if dlg.paste_mode { 365.0 } else { 320.0 }))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("Import persistent process rules from another optimizer, backup JSON, CSV, or pasted text. A safety backup is always created first.")
+                                .font(font_regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            if secondary_btn(ui, if !dlg.paste_mode { "● From File" } else { "○ From File" }) {
+                                dlg.paste_mode = false;
+                                dlg.error = None;
+                            }
+                            if secondary_btn(ui, if dlg.paste_mode { "● Paste Text" } else { "○ Paste Text" }) {
+                                dlg.paste_mode = true;
+                                dlg.error = None;
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        if dlg.paste_mode {
+                            form_row(ui, "Format", |ui| {
+                                egui::ComboBox::from_id_salt("import_paste_source_combo")
+                                    .width(270.0)
+                                    .selected_text(dlg.source.label())
+                                    .show_ui(ui, |ui| {
+                                        for src in [
+                                            ImportSource::Auto,
+                                            ImportSource::ThreadPilot,
+                                            ImportSource::ProcessLasso,
+                                            ImportSource::ThreadLodgeJson,
+                                            ImportSource::Csv,
+                                        ] {
+                                            ui.selectable_value(&mut dlg.source, src, src.label());
+                                        }
+                                    });
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut dlg.paste_text)
+                                    .desired_rows(7)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Paste ThreadPilot JSON, ThreadLodge JSON, Process Lasso INI, or CSV rows..."),
+                            );
+                        } else {
+                            ui.label(RichText::new("Detected sources").font(font_semibold(12.0)).color(TEXT_SECONDARY));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                if secondary_btn(
+                                    ui,
+                                    if tp_path.is_some() { "● ThreadPilot" } else { "○ ThreadPilot" },
+                                ) {
+                                    dlg.source = ImportSource::ThreadPilot;
+                                    dlg.path = tp_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                                    dlg.error = if tp_path.is_none() {
+                                        Some("ThreadPilot persistent_rules.json not found in %APPDATA% — browse manually.".into())
+                                    } else {
+                                        None
+                                    };
+                                }
+                                if secondary_btn(
+                                    ui,
+                                    if pl_path.is_some() { "● Process Lasso" } else { "○ Process Lasso" },
+                                ) {
+                                    dlg.source = ImportSource::ProcessLasso;
+                                    dlg.path = pl_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                                    dlg.error = if pl_path.is_none() {
+                                        Some("Process Lasso prolasso.ini not found — browse manually.".into())
+                                    } else {
+                                        None
+                                    };
+                                }
+                                if secondary_btn(
+                                    ui,
+                                    if latest_backup.is_some() { "● Latest Backup" } else { "○ Latest Backup" },
+                                ) {
+                                    dlg.source = ImportSource::ThreadLodgeJson;
+                                    dlg.path = latest_backup.clone().unwrap_or_default();
+                                    dlg.error = if latest_backup.is_none() {
+                                        Some("No ThreadLodge backups found yet — browse manually.".into())
+                                    } else {
+                                        None
+                                    };
+                                }
+                                if secondary_btn(ui, "CSV File") {
+                                    dlg.source = ImportSource::Csv;
+                                    dlg.error = None;
+                                }
+                            });
+                            if !self.backups.is_empty() {
+                                ui.add_space(6.0);
+                                form_row(ui, "Saved backup", |ui| {
+                                    egui::ComboBox::from_id_salt("import_backup_combo")
+                                        .width(290.0)
+                                        .selected_text("Pick a snapshot...")
+                                        .show_ui(ui, |ui| {
+                                            for b in self.backups.iter().take(15) {
+                                                if ui.selectable_label(dlg.path == b.path, &b.name).clicked() {
+                                                    dlg.source = ImportSource::ThreadLodgeJson;
+                                                    dlg.path = b.path.clone();
+                                                    dlg.error = None;
+                                                }
+                                            }
+                                        });
+                                });
+                            }
+                            ui.add_space(6.0);
+                            form_row(ui, "Format", |ui| {
+                                let prev = dlg.source;
+                                egui::ComboBox::from_id_salt("import_source_combo")
+                                    .width(270.0)
+                                    .selected_text(dlg.source.label())
+                                    .show_ui(ui, |ui| {
+                                        for src in [
+                                            ImportSource::Auto,
+                                            ImportSource::ThreadPilot,
+                                            ImportSource::ProcessLasso,
+                                            ImportSource::ThreadLodgeJson,
+                                            ImportSource::Csv,
+                                        ] {
+                                            ui.selectable_value(&mut dlg.source, src, src.label());
+                                        }
+                                    });
+                                if dlg.source != prev && dlg.path.trim().is_empty()
+                                    && let Some(p) = dlg.source.default_path()
+                                {
+                                    dlg.path = p.to_string_lossy().into_owned();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            form_row(ui, "File path", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [240.0, 26.0],
+                                        egui::TextEdit::singleline(&mut dlg.path)
+                                            .hint_text("Select or paste path (.json / .ini / .csv)"),
+                                    );
+                                    let lbl = if dlg.picking { "Opening..." } else { "Browse..." };
+                                    if secondary_btn(ui, lbl) && !dlg.picking {
+                                        do_browse = true;
+                                    }
+                                });
+                            });
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(20.0, 6.0);
+                            fluent_checkbox(ui, &mut dlg.include_disabled, "Include disabled rules");
+                            fluent_checkbox(ui, &mut dlg.replace, "Replace existing rules");
+                        });
+                        if let Some(ref err) = dlg.error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(err).font(font_regular(11.5)).color(STATUS_RED));
+                        }
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_btn(ui, "Import") {
+                                do_import = true;
+                            }
+                            if secondary_btn(ui, "Cancel") {
+                                do_cancel = true;
+                            }
+                        });
+                    });
+            }
+            if do_browse {
+                if let Some(dlg) = self.import_dialog.as_mut() {
+                    dlg.picking = true;
+                }
+                let tx = self.bg_tx.clone();
+                let ctx_bg = ctx.clone();
+                std::thread::spawn(move || {
+                    let picked = pick_open_file("Select rules file to import");
+                    let _ = tx.send(BgResult::ImportFilePicked(picked));
+                    ctx_bg.request_repaint();
+                });
+            }
+            if do_import {
+                if let Some(dlg) = self.import_dialog.as_mut() {
+                    let result = if dlg.paste_mode {
+                        let raw = dlg.paste_text.trim();
+                        if raw.is_empty() {
+                            dlg.error = Some("Paste rules text first.".into());
+                            None
+                        } else {
+                            Some(import_rules_from_str(
+                                dlg.source,
+                                "clipboard",
+                                std::path::Path::new("clipboard.txt"),
+                                raw,
+                                dlg.include_disabled,
+                                dlg.replace,
+                            ))
+                        }
+                    } else {
+                        let path_str = dlg.path.trim().trim_matches('"').to_string();
+                        if path_str.is_empty() {
+                            dlg.error = Some("Choose a file path first (or click a detected source / Browse...).".into());
+                            None
+                        } else {
+                            Some(import_rules(
+                                dlg.source,
+                                std::path::Path::new(&path_str),
+                                dlg.include_disabled,
+                                dlg.replace,
+                            ))
+                        }
+                    };
+                    if let Some(res) = result {
+                        match res {
+                            Ok(s) => {
+                                self.cfg = load_config().unwrap_or_default();
+                                let warn_suffix = if s.warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({} warning(s))", s.warnings.len())
+                                };
+                                self.status_line = format!(
+                                    "Imported {}/{} rules from {}{}",
+                                    s.imported, s.total_in_source, s.format_detected, warn_suffix
+                                );
+                                self.refresh_backups();
+                                self.import_dialog = None;
+                            }
+                            Err(e) => {
+                                dlg.error = Some(format!("Import failed: {e}"));
+                            }
+                        }
+                    }
+                }
+            } else if do_cancel || !open {
+                self.import_dialog = None;
+            }
+        }
+
+        // Unified confirmation dialog for destructive/critical actions.
+        if let Some(act) = self.confirm_action.take() {
+            let (title, body, detail, confirm_label) = match &act {
+                ConfirmAction::DeleteRule(_, name) => (
+                    "Delete Rule",
+                    format!("Delete rule for '{name}'?"),
+                    "The rule will be removed from config.json immediately.",
+                    "Delete Rule",
+                ),
+                ConfirmAction::DeleteStartup(_, name) => (
+                    "Delete Startup Entry",
+                    format!("Delete startup entry '{name}'?"),
+                    "Removes this entry from Windows autostart. You may need to reinstall or recreate it to undo.",
+                    "Delete Entry",
+                ),
+                ConfirmAction::DeleteBackup(name) => (
+                    "Delete Backup",
+                    format!("Delete backup '{name}'?"),
+                    "This snapshot file will be permanently removed.",
+                    "Delete Backup",
+                ),
+                ConfirmAction::RestoreBackup(name) => (
+                    "Restore Backup",
+                    format!("Restore configuration from '{name}'?"),
+                    "A pre_restore safety backup of your current config will be created first.",
+                    "Restore",
+                ),
+                ConfirmAction::ClearUsageLog => (
+                    "Clear Usage Log",
+                    "Delete all recorded samples in usage.jsonl?".to_string(),
+                    "Historical CPU, RAM, and top-process summaries will be cleared.",
+                    "Clear All",
+                ),
+                ConfirmAction::UnregisterApp => (
+                    "Unregister ThreadLodge",
+                    "Unregister ThreadLodge from Windows?".to_string(),
+                    "Removes Add/Remove Programs, App Paths, and standard autostart entries. The executable file remains on disk.",
+                    "Unregister",
+                ),
+                ConfirmAction::ResetSettings => (
+                    "Reset Settings",
+                    "Reset all app preferences, update speed, and window settings to defaults?".to_string(),
+                    "Your saved process rules and backups will be kept.",
+                    "Reset Settings",
+                ),
+                ConfirmAction::MemoryClean(ma) => (
+                    "Run Memory Tool",
+                    format!("Run '{}' now?", ma.label()),
+                    "Kernel memory list purges can cause brief stutter or slower app relaunches while pages reload from disk.",
+                    "Run Now",
+                ),
+            };
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(430.0, 148.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(body).font(font_semibold(13.0)).color(TEXT_PRIMARY));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(detail).color(TEXT_SECONDARY).font(font_regular(12.0)));
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if danger_btn(ui, confirm_label) {
+                            confirm = true;
+                        }
+                        if secondary_btn(ui, "Cancel") {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                match act {
+                    ConfirmAction::DeleteRule(id, name) => {
+                        if let Some(pos) = self.cfg.rules.iter().position(|r| r.id == id) {
+                            self.cfg.rules.remove(pos);
+                            self.save();
+                            self.status_line = format!("Deleted rule '{name}'");
+                        }
+                    }
+                    ConfirmAction::DeleteStartup(idx, _) => {
+                        if let Some(entry) = self.startup_entries.get(idx) {
+                            match delete_startup_entry(entry) {
+                                Ok(()) => {
+                                    self.status_line = format!("Deleted startup entry '{}'", entry.name);
+                                    self.startup_entries = list_startup_entries();
+                                }
+                                Err(e) => self.status_line = format!("Delete failed: {e}"),
+                            }
+                        }
+                    }
+                    ConfirmAction::DeleteBackup(name) => match delete_backup(&name) {
+                        Ok(()) => {
+                            self.status_line = format!("Deleted backup {name}");
+                            self.refresh_backups();
+                        }
+                        Err(e) => self.status_line = format!("Delete failed: {e}"),
+                    },
+                    ConfirmAction::RestoreBackup(name) => match restore_backup(&name) {
+                        Ok(cfg) => {
+                            self.cfg = cfg;
+                            self.status_line = format!("Restored {} rules from {name}", self.cfg.rules.len());
+                            self.refresh_backups();
+                        }
+                        Err(e) => self.status_line = format!("Restore failed: {e}"),
+                    },
+                    ConfirmAction::ClearUsageLog => {
+                        let _ = clear_usage_log();
+                        self.status_line = "Cleared usage.jsonl".into();
+                    }
+                    ConfirmAction::UnregisterApp => match autostart::uninstall_app() {
+                        Ok(_) => {
+                            let _ = autostart::remove_admin();
+                            self.registered = false;
+                            self.autostart_on = false;
+                            self.admin_autostart_on = false;
+                            self.status_line = "Unregistered from Windows".into();
+                        }
+                        Err(e) => self.status_line = format!("Uninstall error: {e}"),
+                    },
+                    ConfirmAction::ResetSettings => {
+                        self.cfg.settings = DaemonSettings::default();
+                        self.save();
+                        self.status_line = "Reset settings to defaults (rules preserved)".into();
+                    }
+                    ConfirmAction::MemoryClean(ma) => {
+                        if self.bg_busy {
+                            self.status_line = "Another system action is still running...".into();
+                        } else {
+                            self.bg_busy = true;
+                            self.status_line = format!("Running {}...", ma.label());
+                            let tx = self.bg_tx.clone();
+                            let ctx_bg = ctx.clone();
+                            std::thread::spawn(move || {
+                                let res = run_memory_clean(ma).map_err(|e| e.to_string());
+                                let _ = tx.send(BgResult::MemoryCleanDone(ma, res));
+                                ctx_bg.request_repaint();
+                            });
+                        }
+                    }
+                }
+            } else if !cancel && open {
+                self.confirm_action = Some(act);
+            }
+        }
+
+        // Elevation Required modal (Restart as Admin via UAC or copy PowerShell script).
+        if let Some(dlg) = self.elevation_dialog.take() {
+            let mut open = true;
+            let mut do_elevate = false;
+            let mut do_copy = false;
+            let mut do_cancel = false;
+            egui::Window::new(&dlg.title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(500.0, 210.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(&dlg.reason).font(font_regular(12.5)).color(TEXT_PRIMARY));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Admin PowerShell command:").font(font_semibold(11.5)).color(TEXT_SECONDARY));
+                    ui.add_space(2.0);
+                    egui::Frame::new()
+                        .fill(BG_INPUT)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&dlg.ps_script).monospace().size(11.0).color(ACCENT_BLUE)).wrap());
+                        });
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_btn(ui, "Restart as Admin") {
+                            do_elevate = true;
+                        }
+                        if secondary_btn(ui, "Copy Admin Script") {
+                            do_copy = true;
+                        }
+                        if secondary_btn(ui, "Cancel") {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            if do_elevate {
+                let args = if self.guard_enabled { "gui --guard" } else { "gui" };
+                match relaunch_elevated(args) {
+                    Ok(()) => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        self.status_line = format!("Elevation failed: {e}");
+                        self.elevation_dialog = Some(dlg);
+                    }
+                }
+            } else if do_copy {
+                ctx.copy_text(dlg.ps_script.clone());
+                self.status_line = "Copied admin PowerShell command to clipboard".into();
+                self.elevation_dialog = Some(dlg);
+            } else if !do_cancel && open {
+                self.elevation_dialog = Some(dlg);
             }
         }
     }
@@ -2013,25 +3068,70 @@ impl ThreadLodgeApp {
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| "Unknown".into());
                 let restrained = self.rt.probalance.restrained_list().len();
+                let sens = self.cached_sensors.clone();
+                let mem = self.cached_mem.clone();
 
                 let wide = ui.available_width() >= 760.0;
+                let cpu_sub = match (sens.cpu_effective_ghz, sens.cpu_base_ghz) {
+                    (Some(eff), Some(base)) => format!("{eff:.2} GHz (base {base:.2})"),
+                    (Some(eff), None) => format!("{eff:.2} GHz"),
+                    _ => self.rt.topology.summary(),
+                };
+                let kpi2_label = if sens.gpu_available { "GPU" } else { "ACTIVE RULES" };
+                let kpi2_val = if sens.gpu_available {
+                    format!("{:.0}%", sens.gpu_util_pct)
+                } else {
+                    format!("{enabled_rules}/{}", self.cfg.rules.len())
+                };
+                let kpi2_col = if sens.gpu_available {
+                    if sens.gpu_temp_c.unwrap_or(0.0) >= 85.0 {
+                        STATUS_RED
+                    } else {
+                        STATUS_GREEN
+                    }
+                } else {
+                    STATUS_GREEN
+                };
+                let kpi2_sub = if sens.gpu_available {
+                    let t = sens.gpu_temp_c.map(|v| format!("{v:.0}°C")).unwrap_or_default();
+                    let w = sens.gpu_power_w.map(|v| format!("{v:.0}W")).unwrap_or_default();
+                    match (t.is_empty(), w.is_empty()) {
+                        (false, false) => format!("{t}  |  {w}"),
+                        (false, true) => t,
+                        (true, false) => w,
+                        _ => sens.gpu_name.clone(),
+                    }
+                } else {
+                    "Rules active".into()
+                };
+                let ram_sub = if sens.commit_limit_gb > 0.0 {
+                    format!("{}% used  |  {:.1}/{:.1} GB commit", mem.load_pct, sens.commit_total_gb, sens.commit_limit_gb)
+                } else {
+                    format!("{}% used  |  {:.0} MB avail", mem.load_pct, mem.avail_mb)
+                };
+                let rest_sub = format!("{enabled_rules}/{} rules active", self.cfg.rules.len());
+
                 if wide {
                     ui.columns(4, |cols| {
                         fluent_card(&mut cols[0], |ui| {
                             ui.label(RichText::new("CPU").font(font_semibold(11.0)).color(TEXT_SECONDARY));
                             ui.label(RichText::new(format!("{cur_cpu:.1}%")).font(font_bold(26.0)).color(ACCENT_BLUE));
+                            ui.label(RichText::new(&cpu_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                         fluent_card(&mut cols[1], |ui| {
-                            ui.label(RichText::new("COMMITTED RAM").font(font_semibold(11.0)).color(TEXT_SECONDARY));
-                            ui.label(RichText::new(format!("{cur_mem_gb:.1} GB")).font(font_bold(26.0)).color(GRAPH_MEM));
+                            ui.label(RichText::new(kpi2_label).font(font_semibold(11.0)).color(TEXT_SECONDARY));
+                            ui.label(RichText::new(&kpi2_val).font(font_bold(26.0)).color(kpi2_col));
+                            ui.label(RichText::new(&kpi2_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                         fluent_card(&mut cols[2], |ui| {
-                            ui.label(RichText::new("ACTIVE RULES").font(font_semibold(11.0)).color(TEXT_SECONDARY));
-                            ui.label(RichText::new(format!("{enabled_rules}/{}", self.cfg.rules.len())).font(font_bold(26.0)).color(STATUS_GREEN));
+                            ui.label(RichText::new("MEMORY").font(font_semibold(11.0)).color(TEXT_SECONDARY));
+                            ui.label(RichText::new(format!("{cur_mem_gb:.1} GB")).font(font_bold(26.0)).color(GRAPH_MEM));
+                            ui.label(RichText::new(&ram_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                         fluent_card(&mut cols[3], |ui| {
                             ui.label(RichText::new("RESTRAINED").font(font_semibold(11.0)).color(TEXT_SECONDARY));
                             ui.label(RichText::new(restrained.to_string()).font(font_bold(26.0)).color(if restrained > 0 { STATUS_AMBER } else { TEXT_PRIMARY }));
+                            ui.label(RichText::new(&rest_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                     });
                 } else {
@@ -2039,26 +3139,41 @@ impl ThreadLodgeApp {
                         fluent_card(&mut cols[0], |ui| {
                             ui.label(RichText::new("CPU").font(font_semibold(11.0)).color(TEXT_SECONDARY));
                             ui.label(RichText::new(format!("{cur_cpu:.1}%")).font(font_bold(24.0)).color(ACCENT_BLUE));
+                            ui.label(RichText::new(&cpu_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                         fluent_card(&mut cols[1], |ui| {
-                            ui.label(RichText::new("COMMITTED RAM").font(font_semibold(11.0)).color(TEXT_SECONDARY));
-                            ui.label(RichText::new(format!("{cur_mem_gb:.1} GB")).font(font_bold(24.0)).color(GRAPH_MEM));
+                            ui.label(RichText::new(kpi2_label).font(font_semibold(11.0)).color(TEXT_SECONDARY));
+                            ui.label(RichText::new(&kpi2_val).font(font_bold(24.0)).color(kpi2_col));
+                            ui.label(RichText::new(&kpi2_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                     });
                     ui.add_space(8.0);
                     ui.columns(2, |cols| {
                         fluent_card(&mut cols[0], |ui| {
-                            ui.label(RichText::new("ACTIVE RULES").font(font_semibold(11.0)).color(TEXT_SECONDARY));
-                            ui.label(RichText::new(format!("{enabled_rules}/{}", self.cfg.rules.len())).font(font_bold(24.0)).color(STATUS_GREEN));
+                            ui.label(RichText::new("MEMORY").font(font_semibold(11.0)).color(TEXT_SECONDARY));
+                            ui.label(RichText::new(format!("{cur_mem_gb:.1} GB")).font(font_bold(24.0)).color(GRAPH_MEM));
+                            ui.label(RichText::new(&ram_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                         fluent_card(&mut cols[1], |ui| {
                             ui.label(RichText::new("RESTRAINED").font(font_semibold(11.0)).color(TEXT_SECONDARY));
                             ui.label(RichText::new(restrained.to_string()).font(font_bold(24.0)).color(if restrained > 0 { STATUS_AMBER } else { TEXT_PRIMARY }));
+                            ui.label(RichText::new(&rest_sub).font(font_regular(11.0)).color(TEXT_MUTED));
                         });
                     });
                 }
 
                 ui.add_space(12.0);
+                let cpu_meta = {
+                    let mut parts = Vec::new();
+                    if let Some(p) = sens.cpu_perf_pct {
+                        parts.push(format!("{p:.0}% perf"));
+                    }
+                    if let Some(t) = sens.acpi_temp_c {
+                        parts.push(format!("ACPI {t:.1}°C"));
+                    }
+                    parts.push("zero WMI".into());
+                    parts.join("  |  ")
+                };
                 if wide {
                     ui.columns(2, |cols| {
                         fluent_card(&mut cols[0], |ui| {
@@ -2069,9 +3184,10 @@ impl ThreadLodgeApp {
                                 });
                             });
                             ui.add_space(8.0);
-                            draw_sparkline(ui, &self.cpu_history, 100.0, ACCENT_BLUE, 155.0);
+                            draw_sparkline(ui, &self.cpu_history, 100.0, ACCENT_BLUE, 145.0);
                             ui.add_space(4.0);
-                            ui.label(RichText::new("60-sample rolling window | zero WMI").font(font_regular(11.5)).color(TEXT_MUTED));
+                            ui.label(RichText::new(&cpu_meta).font(font_regular(11.5)).color(TEXT_MUTED))
+                                .on_hover_text("CPU clock uses PDH Actual Frequency. ACPI thermal zone reflects the firmware-reported sensor; Windows does not expose direct CPU package temp without a kernel driver.");
                         });
                         fluent_card(&mut cols[1], |ui| {
                             ui.horizontal(|ui| {
@@ -2082,7 +3198,7 @@ impl ThreadLodgeApp {
                             });
                             ui.add_space(8.0);
                             let mem_max = self.mem_history.iter().copied().fold(16.0f32, f32::max) * 1.15;
-                            draw_sparkline(ui, &self.mem_history, mem_max, GRAPH_MEM, 155.0);
+                            draw_sparkline(ui, &self.mem_history, mem_max, GRAPH_MEM, 145.0);
                             ui.add_space(4.0);
                             ui.label(RichText::new(format!("Power Plan: {active_plan}")).font(font_regular(11.5)).color(TEXT_MUTED));
                         });
@@ -2092,6 +3208,8 @@ impl ThreadLodgeApp {
                         section_title(ui, "CPU Utilization");
                         ui.add_space(6.0);
                         draw_sparkline(ui, &self.cpu_history, 100.0, ACCENT_BLUE, 130.0);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&cpu_meta).font(font_regular(11.5)).color(TEXT_MUTED));
                     });
                     ui.add_space(10.0);
                     fluent_card(ui, |ui| {
@@ -2102,18 +3220,116 @@ impl ThreadLodgeApp {
                     });
                 }
 
+                // Dedicated GPU Hardware Telemetry Card (NVML — zero WMI)
+                if sens.gpu_available {
+                    ui.add_space(12.0);
+                    fluent_card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            section_title(ui, &sens.gpu_name);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(ref ps) = sens.gpu_pstate {
+                                    ui.label(RichText::new(ps).font(font_semibold(11.5)).color(TEXT_MUTED));
+                                    ui.label(RichText::new(" | ").color(TEXT_MUTED));
+                                }
+                                let t_col = match sens.gpu_temp_c {
+                                    Some(t) if t >= 85.0 => STATUS_RED,
+                                    Some(t) if t >= 75.0 => STATUS_AMBER,
+                                    _ => STATUS_GREEN,
+                                };
+                                if let Some(t) = sens.gpu_temp_c {
+                                    ui.label(RichText::new(format!("{t:.0}°C")).font(font_semibold(13.0)).color(t_col));
+                                }
+                                if let Some(w) = sens.gpu_power_w {
+                                    let lim = sens.gpu_power_limit_w.map(|l| format!(" / {l:.0}W")).unwrap_or_default();
+                                    ui.label(RichText::new(format!("{w:.1}W{lim}")).font(font_semibold(13.0)).color(ACCENT_BLUE));
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        if wide {
+                            ui.columns(2, |cols| {
+                                draw_sparkline(&mut cols[0], &self.gpu_history, 100.0, STATUS_GREEN, 100.0);
+                                cols[1].add_space(2.0);
+                                cols[1].horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(18.0, 6.0);
+                                    if let Some(c) = sens.gpu_clock_mhz {
+                                        ui.label(RichText::new(format!("Core: {:.2} GHz ({c} MHz)", c as f32 / 1000.0)).font(font_regular(12.5)).color(TEXT_PRIMARY));
+                                    }
+                                    if let Some(mc) = sens.gpu_mem_clock_mhz {
+                                        ui.label(RichText::new(format!("Mem Clk: {mc} MHz")).font(font_regular(12.5)).color(TEXT_PRIMARY));
+                                    }
+                                    ui.label(RichText::new(format!("Mem Ctrl: {:.0}%", sens.gpu_mem_ctrl_pct)).font(font_regular(12.5)).color(TEXT_SECONDARY));
+                                    if let Some(fan) = sens.gpu_fan_pct {
+                                        ui.label(RichText::new(format!("Fan: {fan}%")).font(font_regular(12.5)).color(TEXT_SECONDARY));
+                                    }
+                                });
+                                cols[1].add_space(8.0);
+                                let vram_frac = if sens.gpu_vram_total_mb > 0.0 {
+                                    (sens.gpu_vram_used_mb / sens.gpu_vram_total_mb).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                cols[1].label(
+                                    RichText::new(format!(
+                                        "VRAM: {:.0} / {:.0} MiB ({:.0}%)",
+                                        sens.gpu_vram_used_mb,
+                                        sens.gpu_vram_total_mb,
+                                        vram_frac * 100.0
+                                    ))
+                                    .font(font_semibold(12.0))
+                                    .color(GRAPH_MEM),
+                                );
+                                cols[1].add_space(4.0);
+                                let (bar_r, _) = cols[1].allocate_exact_size(Vec2::new(cols[1].available_width().max(120.0), 10.0), Sense::hover());
+                                cols[1].painter().rect_filled(bar_r, CornerRadius::same(5), BG_INPUT);
+                                let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(bar_r.width() * vram_frac, bar_r.height()));
+                                cols[1].painter().rect_filled(fill_r, CornerRadius::same(5), GRAPH_MEM);
+                            });
+                        } else {
+                            draw_sparkline(ui, &self.gpu_history, 100.0, STATUS_GREEN, 95.0);
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
+                                if let Some(c) = sens.gpu_clock_mhz {
+                                    ui.label(format!("Core: {:.2} GHz", c as f32 / 1000.0));
+                                }
+                                if let Some(mc) = sens.gpu_mem_clock_mhz {
+                                    ui.label(format!("Mem: {mc} MHz"));
+                                }
+                                ui.label(format!("VRAM: {:.0}/{:.0} MiB", sens.gpu_vram_used_mb, sens.gpu_vram_total_mb));
+                            });
+                        }
+                    });
+                }
+
                 ui.add_space(12.0);
                 fluent_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        section_title(ui, "Quick Presets & Diagnostics");
+                        section_title(ui, "Quick Presets & System Diagnostics");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            for (lbl, kind) in [
-                                ("Dev Workstation", PresetKind::DevWorkstation),
-                                ("Battery / Silent", PresetKind::BatterySilent),
-                                ("Competitive Gaming", PresetKind::CompetitiveGaming),
-                                ("Linux Smooth", PresetKind::LinuxSmooth),
+                            for (lbl, kind, tip) in [
+                                (
+                                    "Dev Workstation",
+                                    PresetKind::DevWorkstation,
+                                    "Higher restraint gate (45% total CPU, 20% per-app) so compilers run smoothly with full compute when AFK.",
+                                ),
+                                (
+                                    "Battery / Silent",
+                                    PresetKind::BatterySilent,
+                                    "Aggressive EcoQoS on busy background apps, IdleSaver enabled, SmartTrim at 75% RAM.",
+                                ),
+                                (
+                                    "Competitive Gaming",
+                                    PresetKind::CompetitiveGaming,
+                                    "Tight background limits (20% total CPU gate, EcoQoS + low IO/page priority), Game Mode + prevent sleep, SmartTrim off.",
+                                ),
+                                (
+                                    "Responsive Desktop",
+                                    PresetKind::LinuxSmooth,
+                                    "Formerly 'Linux Smooth': boosts the focused app and gently limits background CPU/IO hogs while awake, then lifts all limits when AFK. Inspired by Linux interactive desktop scheduling.",
+                                ),
                             ] {
-                                if secondary_btn(ui, lbl) {
+                                if secondary_btn_tip(ui, lbl, tip) {
                                     let name = apply_preset(&mut self.cfg, kind);
                                     self.save();
                                     self.status_line = format!("Applied preset: {name}");
@@ -2122,45 +3338,199 @@ impl ThreadLodgeApp {
                         });
                     });
                     ui.add_space(8.0);
-                    let mem = memory_status();
-                    let timer = timer_resolution_ms();
-                    let standby = standby_memory_info();
+                    let timer = &self.cached_timer;
+                    let standby = &self.cached_standby;
+                    if let Some(s) = standby
+                        && mem.total_mb > 0.0
+                    {
+                        let total = mem.total_mb as f32;
+                        let used_mb = (mem.total_mb - mem.avail_mb).max(0.0) as f32;
+                        let mod_mb = s.modified_mb.max(0.0) as f32;
+                        let sb_mb = s.standby_mb.max(0.0) as f32;
+                        let free_mb = (s.free_mb + s.zero_mb).max(0.0) as f32;
+                        let (bar_r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(200.0), 10.0), Sense::hover());
+                        ui.painter().rect_filled(bar_r, CornerRadius::same(5), BG_INPUT);
+                        let mut x = bar_r.left();
+                        for (mb, col) in [
+                            (used_mb, GRAPH_MEM),
+                            (mod_mb, STATUS_AMBER),
+                            (sb_mb, ACCENT_BLUE),
+                            (free_mb, STATUS_GREEN),
+                        ] {
+                            let w = (mb / total).clamp(0.0, 1.0) * bar_r.width();
+                            if w > 0.5 {
+                                let seg = Rect::from_min_size(pos2(x, bar_r.top()), Vec2::new(w.min(bar_r.right() - x), bar_r.height()));
+                                ui.painter().rect_filled(seg, CornerRadius::same(2), col);
+                                x += w;
+                            }
+                        }
+                        resp.on_hover_text(format!(
+                            "Active Used: {used_mb:.0} MB\nModified: {mod_mb:.0} MB\nStandby (cache): {sb_mb:.0} MB\nFree + Zero: {free_mb:.0} MB"
+                        ));
+                        ui.add_space(6.0);
+                    }
+                    let uptime_str = {
+                        let s = sens.uptime_secs;
+                        let d = s / 86400;
+                        let h = (s % 86400) / 3600;
+                        let m = (s % 3600) / 60;
+                        if d > 0 { format!("{d}d {h}h {m}m") } else { format!("{h}h {m}m") }
+                    };
+                    let pwr_str = if sens.battery_present {
+                        let pct = sens.battery_pct.map(|p| format!("{p}%")).unwrap_or_default();
+                        let state = if sens.on_ac {
+                            if sens.battery_charging { "AC charging" } else { "AC" }
+                        } else {
+                            "Battery"
+                        };
+                        let w = sens.battery_power_w.map(|v| format!(" ({v:.1}W)")).unwrap_or_default();
+                        format!("{state} {pct}{w}")
+                    } else if sens.on_ac {
+                        "AC Power".into()
+                    } else {
+                        "Unknown".into()
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(20.0, 6.0);
+                        ui.label(RichText::new(format!("CPU: {}", self.rt.topology.summary())).font(font_regular(12.5)).color(TEXT_SECONDARY));
                         ui.label(
-                            RichText::new(format!("CPU: {}", self.rt.topology.summary()))
+                            RichText::new(format!("RAM Load: {}% ({:.0} MB avail)", mem.load_pct, mem.avail_mb))
                                 .font(font_regular(12.5))
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "RAM Load: {}% ({:.0} MB free)",
-                                mem.load_pct, mem.avail_mb
-                            ))
-                            .font(font_regular(12.5))
-                            .color(if mem.load_pct >= 80 { STATUS_AMBER } else { TEXT_SECONDARY }),
+                                .color(if mem.load_pct >= 80 { STATUS_AMBER } else { TEXT_SECONDARY }),
                         );
                         if let Some(s) = standby {
                             ui.label(
-                                RichText::new(format!("Standby: {:.0} MB", s.standby_mb))
-                                    .font(font_regular(12.5))
-                                    .color(TEXT_SECONDARY),
+                                RichText::new(format!(
+                                    "Standby {:.0} MB | Mod {:.0} MB | Free {:.0} MB",
+                                    s.standby_mb, s.modified_mb, s.free_mb + s.zero_mb
+                                ))
+                                .font(font_regular(12.5))
+                                .color(TEXT_SECONDARY),
                             );
                         }
                         if let Some(t) = timer {
-                            ui.label(
-                                RichText::new(format!("Timer: {:.2} ms", t.current_ms))
-                                    .font(font_regular(12.5))
-                                    .color(TEXT_SECONDARY),
-                            );
+                            ui.label(RichText::new(format!("Timer: {:.2} ms", t.current_ms)).font(font_regular(12.5)).color(TEXT_SECONDARY));
                         }
-                        ui.label(
-                            RichText::new(format!("Session: {:?}", self.rt.last_session_state))
+                        ui.label(RichText::new(format!("Power: {pwr_str}")).font(font_regular(12.5)).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(format!("Uptime: {uptime_str}")).font(font_regular(12.5)).color(TEXT_SECONDARY));
+                        if sens.handles > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Handles: {} | Threads: {} | Procs: {}",
+                                    sens.handles, sens.threads, sens.processes
+                                ))
                                 .font(font_regular(12.5))
                                 .color(TEXT_SECONDARY),
-                        );
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Kernel Pool: {:.0} MB paged / {:.0} MB nonpaged",
+                                    sens.kernel_paged_mb, sens.kernel_nonpaged_mb
+                                ))
+                                .font(font_regular(12.5))
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
+                        ui.label(RichText::new(format!("Session: {:?}", self.rt.last_session_state)).font(font_regular(12.5)).color(TEXT_SECONDARY));
                     });
                 });
+
+                // Per-Core CPU Heatmap + Hybrid P/E Load Bar + DPC/ISR Readout
+                if !self.rt.core_perf.core_pcts.is_empty() {
+                    ui.add_space(12.0);
+                    fluent_card(ui, |ui| {
+                        let max_eff = self.rt.topology.max_efficiency_class();
+                        let (mut p_sum, mut p_cnt, mut e_sum, mut e_cnt) = (0.0f32, 0usize, 0.0f32, 0usize);
+                        for (idx, &pct) in self.rt.core_perf.core_pcts.iter().enumerate() {
+                            let is_p = self
+                                .rt
+                                .topology
+                                .sets
+                                .iter()
+                                .find(|s| s.logical_index as usize == idx)
+                                .map(|s| !self.rt.topology.is_hybrid || s.efficiency_class == max_eff)
+                                .unwrap_or(true);
+                            if is_p {
+                                p_sum += pct;
+                                p_cnt += 1;
+                            } else {
+                                e_sum += pct;
+                                e_cnt += 1;
+                            }
+                        }
+                        let p_avg = if p_cnt > 0 { p_sum / p_cnt as f32 } else { 0.0 };
+                        let e_avg = if e_cnt > 0 { e_sum / e_cnt as f32 } else { 0.0 };
+
+                        ui.horizontal_wrapped(|ui| {
+                            section_title(ui, "Per-Core Utilization & Latency");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "DPC {:.2}%  |  ISR {:.2}%  |  {:.0} int/s",
+                                        self.rt.core_perf.dpc_pct,
+                                        self.rt.core_perf.isr_pct,
+                                        self.rt.core_perf.interrupts_per_s
+                                    ))
+                                    .font(font_regular(12.0))
+                                    .color(if self.rt.core_perf.dpc_pct >= 5.0 { STATUS_AMBER } else { TEXT_SECONDARY }),
+                                );
+                            });
+                        });
+                        if self.rt.topology.is_hybrid {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(20.0, 4.0);
+                                ui.label(RichText::new(format!("P-Cores avg: {p_avg:.1}% ({p_cnt}T)")).font(font_semibold(12.0)).color(ACCENT_BLUE));
+                                ui.label(RichText::new(format!("E-Cores avg: {e_avg:.1}% ({e_cnt}T)")).font(font_semibold(12.0)).color(STATUS_GREEN));
+                            });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            for (idx, &pct) in self.rt.core_perf.core_pcts.iter().enumerate() {
+                                let is_p = self
+                                    .rt
+                                    .topology
+                                    .sets
+                                    .iter()
+                                    .find(|s| s.logical_index as usize == idx)
+                                    .map(|s| !self.rt.topology.is_hybrid || s.efficiency_class == max_eff)
+                                    .unwrap_or(true);
+                                let fill = if pct >= 75.0 {
+                                    Color32::from_rgb(0x7A, 0x26, 0x22)
+                                } else if pct >= 40.0 {
+                                    Color32::from_rgb(0x61, 0x4A, 0x10)
+                                } else if pct >= 12.0 {
+                                    Color32::from_rgb(0x16, 0x44, 0x62)
+                                } else {
+                                    BG_INPUT
+                                };
+                                let border = if is_p { ACCENT_BLUE } else { STATUS_GREEN };
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(52.0, 38.0), Sense::hover());
+                                ui.painter().rect_filled(r, CornerRadius::same(4), fill);
+                                ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 0x55)), egui::StrokeKind::Inside);
+                                let tag = if self.rt.topology.is_hybrid {
+                                    if is_p { format!("P{idx}") } else { format!("E{idx}") }
+                                } else {
+                                    format!("C{idx}")
+                                };
+                                let g_tag = ui.painter().layout_no_wrap(tag, font_regular(10.0), TEXT_SECONDARY);
+                                ui.painter().galley(pos2(r.left() + 5.0, r.top() + 3.0), g_tag, TEXT_SECONDARY);
+                                let g_val = ui.painter().layout_no_wrap(format!("{pct:.0}%"), font_semibold(12.0), TEXT_PRIMARY);
+                                ui.painter().galley(pos2(r.right() - 5.0 - g_val.size().x, r.bottom() - 4.0 - g_val.size().y), g_val, TEXT_PRIMARY);
+                                resp.on_hover_text(format!("CPU #{idx} ({}): {pct:.1}%", if is_p { "P-core" } else { "E-core" }));
+                            }
+                        });
+                        if !self.is_admin && self.rt.core_perf.dpc_pct == 0.0 && self.rt.core_perf.isr_pct == 0.0 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Note: Win11 VBS/HVCI may zero DPC/ISR counters when unelevated.")
+                                    .font(font_regular(11.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                }
 
                 ui.add_space(12.0);
                 fluent_card(ui, |ui| {
@@ -2237,6 +3607,11 @@ impl ThreadLodgeApp {
             let ord = match self.proc_sort {
                 ProcSort::Pid => a.pid.cmp(&b.pid),
                 ProcSort::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
+                ProcSort::Gpu => a.gpu_pct.total_cmp(&b.gpu_pct),
+                ProcSort::Vram => a.gpu_vram_mb.total_cmp(&b.gpu_vram_mb),
+                ProcSort::Io => a.io_mb_s.total_cmp(&b.io_mb_s),
+                ProcSort::Faults => a.page_faults_per_s.total_cmp(&b.page_faults_per_s),
+                ProcSort::Handles => a.handles.cmp(&b.handles),
                 ProcSort::PrivateMem => a.private_mb.total_cmp(&b.private_mb),
                 ProcSort::WorkingSet => a.working_set_mb.total_cmp(&b.working_set_mb),
                 ProcSort::Threads => a.threads.cmp(&b.threads),
@@ -2247,134 +3622,216 @@ impl ThreadLodgeApp {
         rows.truncate(200);
 
         let mut action: Option<ProcAction> = None;
+        let l3_groups = self.rt.topology.l3_groups.clone();
 
         fluent_card(ui, |ui| {
-            let total_w = (ui.available_width() - SCROLL_GUTTER).max(460.0);
-            let w_pid = (total_w * 0.09).max(52.0);
-            let w_cpu = (total_w * 0.10).max(58.0);
-            let w_priv = (total_w * 0.11).max(66.0);
-            let w_ws = (total_w * 0.11).max(66.0);
-            let w_thr = (total_w * 0.09).max(56.0);
-            let w_act = 42.0_f32;
-            let w_name = (total_w - w_pid - w_cpu - w_priv - w_ws - w_thr - w_act).max(120.0);
+            let avail_w = (ui.available_width() - SCROLL_GUTTER).max(460.0);
+            let w_pid = 60.0_f32;
+            let w_cpu = 64.0_f32;
+            let w_gpu = 62.0_f32;
+            let w_vram = 76.0_f32;
+            let w_io = 72.0_f32;
+            let w_flt = 74.0_f32;
+            let w_hnd = 64.0_f32;
+            let w_priv = 72.0_f32;
+            let w_ws = 72.0_f32;
+            let w_thr = 62.0_f32;
+            let w_act = 40.0_f32;
+            let fixed = w_pid + w_cpu + w_gpu + w_vram + w_io + w_flt + w_hnd + w_priv + w_ws + w_thr + w_act;
+            let w_name = (avail_w - fixed).max(210.0);
+            let total_w = fixed + w_name;
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                if sort_header_cell(ui, w_pid, "PID", self.proc_sort == ProcSort::Pid, self.proc_sort_desc, true) {
-                    if self.proc_sort == ProcSort::Pid { self.proc_sort_desc = !self.proc_sort_desc; }
-                    else { self.proc_sort = ProcSort::Pid; self.proc_sort_desc = false; }
-                }
-                if sort_header_cell(ui, w_cpu, "CPU %", self.proc_sort == ProcSort::Cpu, self.proc_sort_desc, true) {
-                    if self.proc_sort == ProcSort::Cpu { self.proc_sort_desc = !self.proc_sort_desc; }
-                    else { self.proc_sort = ProcSort::Cpu; self.proc_sort_desc = true; }
-                }
-                if sort_header_cell(ui, w_priv, "Priv MB", self.proc_sort == ProcSort::PrivateMem, self.proc_sort_desc, true) {
-                    if self.proc_sort == ProcSort::PrivateMem { self.proc_sort_desc = !self.proc_sort_desc; }
-                    else { self.proc_sort = ProcSort::PrivateMem; self.proc_sort_desc = true; }
-                }
-                if sort_header_cell(ui, w_ws, "WS MB", self.proc_sort == ProcSort::WorkingSet, self.proc_sort_desc, true) {
-                    if self.proc_sort == ProcSort::WorkingSet { self.proc_sort_desc = !self.proc_sort_desc; }
-                    else { self.proc_sort = ProcSort::WorkingSet; self.proc_sort_desc = true; }
-                }
-                if sort_header_cell(ui, w_thr, "Threads", self.proc_sort == ProcSort::Threads, self.proc_sort_desc, true) {
-                    if self.proc_sort == ProcSort::Threads { self.proc_sort_desc = !self.proc_sort_desc; }
-                    else { self.proc_sort = ProcSort::Threads; self.proc_sort_desc = true; }
-                }
-                if sort_header_cell(ui, w_name, "   Name", self.proc_sort == ProcSort::Name, self.proc_sort_desc, false) {
-                    if self.proc_sort == ProcSort::Name { self.proc_sort_desc = !self.proc_sort_desc; }
-                    else { self.proc_sort = ProcSort::Name; self.proc_sort_desc = false; }
-                }
-                cell(ui, w_act, 30.0, Align::Center, |ui| { ui.label(""); });
-            });
-            ui.add_space(2.0);
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .id_salt("procs_scroll")
-                .auto_shrink([false, false])
+            egui::ScrollArea::horizontal()
+                .id_salt("procs_hscroll")
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (i, p) in rows.into_iter().enumerate() {
-                        let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(total_w, 34.0), Sense::click());
-                        if row_resp.hovered() {
-                            ui.painter().rect_filled(row_rect, CornerRadius::same(4), ROW_HOVER);
-                        } else if i % 2 == 1 {
-                            ui.painter().rect_filled(row_rect, CornerRadius::same(0), ROW_ALT);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if sort_header_cell(ui, w_pid, "PID", self.proc_sort == ProcSort::Pid, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Pid { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Pid; self.proc_sort_desc = false; }
                         }
-                        ui.painter().line_segment(
-                            [pos2(row_rect.left(), row_rect.bottom()), pos2(row_rect.right(), row_rect.bottom())],
-                            Stroke::new(1.0_f32, ROW_DIVIDER),
-                        );
+                        if sort_header_cell(ui, w_cpu, "CPU %", self.proc_sort == ProcSort::Cpu, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Cpu { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Cpu; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_gpu, "GPU %", self.proc_sort == ProcSort::Gpu, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Gpu { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Gpu; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_vram, "VRAM", self.proc_sort == ProcSort::Vram, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Vram { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Vram; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_io, "I/O MB/s", self.proc_sort == ProcSort::Io, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Io { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Io; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_flt, "Faults/s", self.proc_sort == ProcSort::Faults, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Faults { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Faults; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_hnd, "Handles", self.proc_sort == ProcSort::Handles, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Handles { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Handles; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_priv, "Priv MB", self.proc_sort == ProcSort::PrivateMem, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::PrivateMem { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::PrivateMem; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_ws, "WS MB", self.proc_sort == ProcSort::WorkingSet, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::WorkingSet { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::WorkingSet; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_thr, "Threads", self.proc_sort == ProcSort::Threads, self.proc_sort_desc, true) {
+                            if self.proc_sort == ProcSort::Threads { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Threads; self.proc_sort_desc = true; }
+                        }
+                        if sort_header_cell(ui, w_name, "   Name", self.proc_sort == ProcSort::Name, self.proc_sort_desc, false) {
+                            if self.proc_sort == ProcSort::Name { self.proc_sort_desc = !self.proc_sort_desc; }
+                            else { self.proc_sort = ProcSort::Name; self.proc_sort_desc = false; }
+                        }
+                        cell(ui, w_act, 30.0, Align::Center, |ui| { ui.label(""); });
+                    });
+                    ui.add_space(2.0);
+                    ui.separator();
 
-                        let pid = p.pid;
-                        let name = p.name.clone();
-                        let norm = p.normalized_name.clone();
-                        let wtitle = p.window_title.clone();
-
-                        row_resp.context_menu(|ui| {
-                            ui.set_min_width(195.0);
-                            render_process_menu(ui, pid, &name, &norm, wtitle.as_deref(), &mut action, true);
-                        });
-
-                        let mut row_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(row_rect)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        row_ui.spacing_mut().item_spacing.x = 0.0;
-
-                        cell(&mut row_ui, w_pid, 34.0, Align::Max, |ui| {
-                            ui.label(RichText::new(format!("{}   ", p.pid)).color(TEXT_SECONDARY).font(font_regular(12.5)));
-                        });
-                        cell(&mut row_ui, w_cpu, 34.0, Align::Max, |ui| {
-                            let col = if p.cpu_pct >= 25.0 {
-                                STATUS_RED
-                            } else if p.cpu_pct >= 10.0 {
-                                STATUS_AMBER
-                            } else if p.cpu_pct > 0.5 {
-                                ACCENT_BLUE
-                            } else {
-                                TEXT_SECONDARY
-                            };
-                            ui.label(RichText::new(format!("{:.1}%   ", p.cpu_pct)).color(col).font(font_semibold(12.5)));
-                        });
-                        cell(&mut row_ui, w_priv, 34.0, Align::Max, |ui| {
-                            ui.label(RichText::new(format!("{:.1}   ", p.private_mb)).font(font_regular(12.5)));
-                        });
-                        cell(&mut row_ui, w_ws, 34.0, Align::Max, |ui| {
-                            ui.label(RichText::new(format!("{:.1}   ", p.working_set_mb)).font(font_regular(12.5)));
-                        });
-                        cell(&mut row_ui, w_thr, 34.0, Align::Max, |ui| {
-                            ui.label(RichText::new(format!("{}   ", p.threads)).color(TEXT_SECONDARY).font(font_regular(12.5)));
-                        });
-                        cell(&mut row_ui, w_name, 34.0, Align::Min, |ui| {
-                            ui.add_space(14.0);
-                            if let Some(ref title) = p.window_title {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("{}  ", p.name))
-                                            .font(font_regular(13.0))
-                                            .color(TEXT_PRIMARY),
-                                    ),
+                    egui::ScrollArea::vertical()
+                        .id_salt("procs_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, p) in rows.into_iter().enumerate() {
+                                let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(total_w, 34.0), Sense::click());
+                                if row_resp.hovered() {
+                                    ui.painter().rect_filled(row_rect, CornerRadius::same(4), ROW_HOVER);
+                                } else if i % 2 == 1 {
+                                    ui.painter().rect_filled(row_rect, CornerRadius::same(0), ROW_ALT);
+                                }
+                                ui.painter().line_segment(
+                                    [pos2(row_rect.left(), row_rect.bottom()), pos2(row_rect.right(), row_rect.bottom())],
+                                    Stroke::new(1.0_f32, ROW_DIVIDER),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("— {title}"))
-                                            .font(font_regular(12.0))
-                                            .color(TEXT_SECONDARY),
-                                    )
-                                    .truncate(),
+
+                                let pid = p.pid;
+                                let ct = p.creation_time_100ns;
+                                let name = p.name.clone();
+                                let norm = p.normalized_name.clone();
+                                let wtitle = p.window_title.clone();
+                                let exe = p.exe_path.clone();
+
+                                row_resp.context_menu(|ui| {
+                                    ui.set_min_width(210.0);
+                                    render_process_menu(
+                                        ui,
+                                        pid,
+                                        ct,
+                                        &name,
+                                        &norm,
+                                        wtitle.as_deref(),
+                                        exe.as_deref(),
+                                        &l3_groups,
+                                        &mut action,
+                                        true,
+                                    );
+                                });
+
+                                let mut row_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(row_rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
                                 );
-                            } else {
-                                ui.add(egui::Label::new(RichText::new(&p.name).font(font_regular(13.0))).truncate());
+                                row_ui.spacing_mut().item_spacing.x = 0.0;
+
+                                cell(&mut row_ui, w_pid, 34.0, Align::Max, |ui| {
+                                    ui.label(RichText::new(format!("{}  ", p.pid)).color(TEXT_SECONDARY).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_cpu, 34.0, Align::Max, |ui| {
+                                    let col = if p.cpu_pct >= 25.0 {
+                                        STATUS_RED
+                                    } else if p.cpu_pct >= 10.0 {
+                                        STATUS_AMBER
+                                    } else if p.cpu_pct > 0.5 {
+                                        ACCENT_BLUE
+                                    } else {
+                                        TEXT_SECONDARY
+                                    };
+                                    ui.label(RichText::new(format!("{:.1}%  ", p.cpu_pct)).color(col).font(font_semibold(12.0)));
+                                });
+                                cell(&mut row_ui, w_gpu, 34.0, Align::Max, |ui| {
+                                    let col = if p.gpu_pct >= 40.0 { STATUS_AMBER } else if p.gpu_pct > 0.5 { STATUS_GREEN } else { TEXT_MUTED };
+                                    ui.label(RichText::new(format!("{:.1}%  ", p.gpu_pct)).color(col).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_vram, 34.0, Align::Max, |ui| {
+                                    let txt = if p.gpu_vram_mb >= 0.5 { format!("{:.0} MB  ", p.gpu_vram_mb) } else { "-  ".into() };
+                                    let resp = ui.label(RichText::new(txt).color(TEXT_SECONDARY).font(font_regular(12.0)));
+                                    if p.gpu_vram_mb >= 0.5 || p.gpu_shared_mb >= 0.5 {
+                                        resp.on_hover_text(format!(
+                                            "Dedicated VRAM: {:.1} MB\nShared GPU Memory: {:.1} MB",
+                                            p.gpu_vram_mb, p.gpu_shared_mb
+                                        ));
+                                    }
+                                });
+                                cell(&mut row_ui, w_io, 34.0, Align::Max, |ui| {
+                                    let txt = if p.io_mb_s >= 0.01 { format!("{:.2}  ", p.io_mb_s) } else { "-  ".into() };
+                                    ui.label(RichText::new(txt).color(if p.io_mb_s >= 10.0 { STATUS_AMBER } else { TEXT_SECONDARY }).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_flt, 34.0, Align::Max, |ui| {
+                                    let txt = if p.page_faults_per_s >= 1.0 { format!("{:.0}  ", p.page_faults_per_s) } else { "-  ".into() };
+                                    ui.label(RichText::new(txt).color(TEXT_SECONDARY).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_hnd, 34.0, Align::Max, |ui| {
+                                    ui.label(RichText::new(format!("{}  ", p.handles)).color(TEXT_SECONDARY).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_priv, 34.0, Align::Max, |ui| {
+                                    ui.label(RichText::new(format!("{:.1}  ", p.private_mb)).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_ws, 34.0, Align::Max, |ui| {
+                                    ui.label(RichText::new(format!("{:.1}  ", p.working_set_mb)).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_thr, 34.0, Align::Max, |ui| {
+                                    ui.label(RichText::new(format!("{}  ", p.threads)).color(TEXT_SECONDARY).font(font_regular(12.0)));
+                                });
+                                cell(&mut row_ui, w_name, 34.0, Align::Min, |ui| {
+                                    ui.add_space(12.0);
+                                    if let Some(ref title) = p.window_title {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{}  ", p.name))
+                                                    .font(font_regular(13.0))
+                                                    .color(TEXT_PRIMARY),
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("— {title}"))
+                                                    .font(font_regular(12.0))
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                    } else {
+                                        ui.add(egui::Label::new(RichText::new(&p.name).font(font_regular(13.0))).truncate());
+                                    }
+                                });
+                                cell(&mut row_ui, w_act, 34.0, Align::Center, |ui| {
+                                    three_dot_menu(ui, ("pmenu", pid, i), |ui| {
+                                        render_process_menu(
+                                            ui,
+                                            pid,
+                                            ct,
+                                            &name,
+                                            &norm,
+                                            wtitle.as_deref(),
+                                            exe.as_deref(),
+                                            &l3_groups,
+                                            &mut action,
+                                            false,
+                                        );
+                                    });
+                                });
                             }
                         });
-                        cell(&mut row_ui, w_act, 34.0, Align::Center, |ui| {
-                            three_dot_menu(ui, ("pmenu", pid, i), |ui| {
-                                render_process_menu(ui, pid, &name, &norm, wtitle.as_deref(), &mut action, false);
-                            });
-                        });
-                    }
                 });
         });
 
@@ -2402,6 +3859,32 @@ impl ThreadLodgeApp {
                     Ok(()) => self.status_line = format!("Set {name} (PID {pid}) priority to {p:?}"),
                     Err(e) => self.status_line = format!("Priority failed: {e}"),
                 },
+                ProcAction::CpuPreset(pid, name, preset) => {
+                    let (ids, _, _) = self.rt.topology.resolve_preset(preset);
+                    match set_process_cpu_set_ids(pid, &ids) {
+                        Ok(n) => self.status_line = format!("Pinned {name} (PID {pid}) to {} ({n} threads)", preset.label()),
+                        Err(e) => self.status_line = format!("CPU preset failed: {e}"),
+                    }
+                }
+                ProcAction::GpuPref(_pid, name, exe, pref) => match set_app_gpu_preference(&exe, pref) {
+                    Ok(()) => self.status_line = format!("Set {name} GPU preference to {} (applies on restart)", pref.label()),
+                    Err(e) => self.status_line = format!("GPU preference failed: {e}"),
+                },
+                ProcAction::KeepTimers(pid, name, on) => match set_process_ignore_timer_res(pid, on) {
+                    Ok(()) => self.status_line = format!("Enabled precise background timers for {name} (PID {pid})"),
+                    Err(e) => self.status_line = format!("Timer exemption failed: {e}"),
+                },
+                ProcAction::OpenLocation(exe) => {
+                    if let Err(e) = open_file_location(&exe) {
+                        self.status_line = format!("Open location failed: {e}");
+                    }
+                }
+                ProcAction::Restart(pid, ct, name, exe) => {
+                    self.pending_restart = Some((pid, ct, name, exe));
+                }
+                ProcAction::Kill(pid, ct, name, tree) => {
+                    self.pending_kill = Some((pid, ct, name, tree));
+                }
                 ProcAction::AddGame(n) => {
                     if !self.cfg.game_mode.process_list.contains(&n) {
                         self.cfg.game_mode.process_list.push(n.clone());
@@ -2513,6 +3996,8 @@ impl ThreadLodgeApp {
                         ideal_processor: String::new(),
                         page_priority: None,
                         gpu_priority: None,
+                        gpu_preference: None,
+                        keep_precise_timers: None,
                         efficiency_mode: self.new_eco,
                         power_plan_guid: None,
                         instance_balancer: false,
@@ -2550,6 +4035,8 @@ impl ThreadLodgeApp {
                         memory_priority: self.new_mem_prio,
                         page_priority: None,
                         gpu_priority: None,
+                        gpu_preference: None,
+                        keep_precise_timers: None,
                         efficiency_mode: self.new_eco.then_some(true),
                         power_plan_guid: None,
                         instance_balancer: None,
@@ -2579,20 +4066,40 @@ impl ThreadLodgeApp {
         ui.horizontal(|ui| {
             fluent_search_box(ui, &mut self.rule_filter, "Search rules by process name...", 340.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if secondary_btn(ui, "Import ThreadPilot") {
-                    if let Some(p) = default_threadpilot_rules_path() {
-                        match import_threadpilot_rules(&p, true, false) {
-                            Ok(s) => {
-                                self.cfg = load_config().unwrap_or_default();
-                                self.status_line = format!("Imported {}/{} rules from ThreadPilot", s.imported, s.total_in_source);
-                                self.refresh_backups();
-                            }
-                            Err(e) => self.status_line = format!("Import failed: {e}"),
-                        }
-                    } else {
-                        self.status_line = "ThreadPilot persistent_rules.json not found".into();
+                ui.menu_button(RichText::new("Import from... ▾").font(font_semibold(12.5)), |ui| {
+                    ui.set_min_width(250.0);
+                    if menu_item_icon(ui, Some(MenuIcon::Plus), "Browse / Auto-detect file...", false) {
+                        self.open_import_dialog(Some(ImportSource::Auto));
+                        ui.close_menu();
                     }
-                }
+                    ui.separator();
+                    let tp_lbl = if default_threadpilot_rules_path().is_some() {
+                        "ThreadPilot (detected)"
+                    } else {
+                        "ThreadPilot (persistent_rules.json)"
+                    };
+                    if menu_item_icon(ui, Some(MenuIcon::List), tp_lbl, false) {
+                        self.open_import_dialog(Some(ImportSource::ThreadPilot));
+                        ui.close_menu();
+                    }
+                    let pl_lbl = if default_process_lasso_path().is_some() {
+                        "Process Lasso (detected)"
+                    } else {
+                        "Process Lasso (prolasso.ini)"
+                    };
+                    if menu_item_icon(ui, Some(MenuIcon::List), pl_lbl, false) {
+                        self.open_import_dialog(Some(ImportSource::ProcessLasso));
+                        ui.close_menu();
+                    }
+                    if menu_item_icon(ui, Some(MenuIcon::Restore), "ThreadLodge JSON / Backup", false) {
+                        self.open_import_dialog(Some(ImportSource::ThreadLodgeJson));
+                        ui.close_menu();
+                    }
+                    if menu_item_icon(ui, Some(MenuIcon::List), "CSV Rules (.csv)", false) {
+                        self.open_import_dialog(Some(ImportSource::Csv));
+                        ui.close_menu();
+                    }
+                });
             });
         });
         ui.add_space(10.0);
@@ -2773,6 +4280,8 @@ impl ThreadLodgeApp {
                                     if let Some(p) = rule.cpu_preset { label.push_str(&format!("  [{}]", p.label())); }
                                     if let Some(c) = rule.cpu_cap_pct { label.push_str(&format!("  [CAP {c}%]")); }
                                     if rule.gpu_priority.is_some() { label.push_str("  [GPU]"); }
+                                    if rule.gpu_preference.is_some() { label.push_str("  [GPUPREF]"); }
+                                    if rule.keep_precise_timers.unwrap_or(false) { label.push_str("  [TIMER]"); }
                                     if rule.inherit_children.unwrap_or(false) { label.push_str("  [INH]"); }
                                     if rule.pinned.unwrap_or(false) { label.push_str("  [PIN]"); }
                                     if rule.keep_awake.unwrap_or(false) { label.push_str("  [AWAKE]"); }
@@ -2896,8 +4405,11 @@ impl ThreadLodgeApp {
             self.rule_draft_err = None;
         }
         if let Some(idx) = to_remove {
-            self.cfg.rules.remove(idx);
-            changed = true;
+            let r = &self.cfg.rules[idx];
+            self.confirm_action = Some(ConfirmAction::DeleteRule(
+                r.id.clone(),
+                r.process_name.clone(),
+            ));
         }
         if changed {
             self.save();
@@ -2919,174 +4431,221 @@ impl ThreadLodgeApp {
         };
         let l3_groups = self.rt.topology.l3_groups.clone();
         let plans = self.power_plans.clone();
+        let two_col = ctx.screen_rect().width() >= 920.0;
+        let win_w = if two_col { 860.0 } else { 560.0 };
+        let max_h = if two_col { 460.0 } else { 440.0 };
+
+        let draw_identity_cpu = |ui: &mut egui::Ui, draft: &mut RuleDraft| {
+            form_row(ui, "Process name", |ui| {
+                fluent_text_input(ui, &mut draft.process_name, "e.g. rustc or chrome*", 230.0);
+            });
+            form_row(ui, "Display name", |ui| {
+                fluent_text_input(ui, &mut draft.name, "Optional friendly label", 230.0);
+            });
+            form_row(ui, "Enabled", |ui| {
+                fluent_toggle(ui, &mut draft.enabled, "Rule active");
+            });
+
+            ui.add_space(6.0);
+            section_title(ui, "CPU, Topology & Cap");
+            ui.add_space(4.0);
+            form_row(ui, "Priority", |ui| {
+                egui::ComboBox::from_id_salt("re_prio")
+                    .width(160.0)
+                    .selected_text(draft.priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.priority, None, "None");
+                        for p in [
+                            PriorityClass::Idle, PriorityClass::BelowNormal, PriorityClass::Normal,
+                            PriorityClass::AboveNormal, PriorityClass::High, PriorityClass::Realtime,
+                        ] {
+                            ui.selectable_value(&mut draft.priority, Some(p), format!("{p:?}"));
+                        }
+                    });
+            });
+            form_row(ui, "CPU preset", |ui| {
+                egui::ComboBox::from_id_salt("re_preset")
+                    .width(160.0)
+                    .selected_text(draft.cpu_preset.map(|p| p.label()).unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.cpu_preset, None, "None");
+                        for p in [CpuPreset::All, CpuPreset::PCores, CpuPreset::ECores, CpuPreset::NoSmt] {
+                            ui.selectable_value(&mut draft.cpu_preset, Some(p), p.label());
+                        }
+                        for g in &l3_groups {
+                            let p = CpuPreset::L3Group(*g);
+                            ui.selectable_value(&mut draft.cpu_preset, Some(p), p.label());
+                        }
+                    });
+            });
+            form_row(ui, "Affinity mask", |ui| {
+                fluent_text_input(ui, &mut draft.affinity_mask, "Hex e.g. 0xffffc", 160.0);
+            });
+            form_row(ui, "CPU sets", |ui| {
+                fluent_text_input(ui, &mut draft.cpu_sets, "e.g. 0-3,8-11", 160.0);
+            });
+            form_row(ui, "CPU rate cap (%)", |ui| {
+                fluent_text_input(ui, &mut draft.cpu_cap_pct, "1–100 (Job Object)", 160.0);
+            });
+            form_row(ui, "Ideal processor", |ui| {
+                fluent_text_input(ui, &mut draft.ideal_processor, "CPU index (optional)", 160.0);
+            });
+        };
+
+        let draw_io_flags = |ui: &mut egui::Ui, draft: &mut RuleDraft| {
+            section_title(ui, "I/O, Memory & GPU");
+            ui.add_space(4.0);
+            form_row(ui, "IO priority", |ui| {
+                egui::ComboBox::from_id_salt("re_io")
+                    .width(160.0)
+                    .selected_text(draft.io_priority.map(|i| format!("{i:?}")).unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.io_priority, None, "None");
+                        for io in [IoPriority::VeryLow, IoPriority::Low, IoPriority::Normal, IoPriority::High] {
+                            ui.selectable_value(&mut draft.io_priority, Some(io), format!("{io:?}"));
+                        }
+                    });
+            });
+            form_row(ui, "Memory priority", |ui| {
+                egui::ComboBox::from_id_salt("re_mem")
+                    .width(160.0)
+                    .selected_text(draft.memory_priority.map(|m| format!("{m:?}")).unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.memory_priority, None, "None");
+                        for m in [
+                            MemoryPriority::VeryLow, MemoryPriority::Low, MemoryPriority::Medium,
+                            MemoryPriority::BelowNormal, MemoryPriority::Normal,
+                        ] {
+                            ui.selectable_value(&mut draft.memory_priority, Some(m), format!("{m:?}"));
+                        }
+                    });
+            });
+            form_row(ui, "Page priority", |ui| {
+                egui::ComboBox::from_id_salt("re_page")
+                    .width(160.0)
+                    .selected_text(draft.page_priority.map(|p| p.to_string()).unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.page_priority, None, "None");
+                        for pg in 1..=5u32 {
+                            let lbl = match pg {
+                                1 => "1 (Lowest)",
+                                2 => "2 (Low)",
+                                3 => "3 (Medium)",
+                                4 => "4 (BelowNormal)",
+                                _ => "5 (Normal)",
+                            };
+                            ui.selectable_value(&mut draft.page_priority, Some(pg), lbl);
+                        }
+                    });
+            });
+            form_row(ui, "GPU priority", |ui| {
+                egui::ComboBox::from_id_salt("re_gpu")
+                    .width(160.0)
+                    .selected_text(draft.gpu_priority.map(|g| format!("{g:?}")).unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.gpu_priority, None, "None");
+                        for g in [
+                            GpuPriority::Idle, GpuPriority::BelowNormal, GpuPriority::Normal,
+                            GpuPriority::AboveNormal, GpuPriority::High, GpuPriority::Realtime,
+                        ] {
+                            ui.selectable_value(&mut draft.gpu_priority, Some(g), format!("{g:?}"));
+                        }
+                    });
+            });
+            form_row(ui, "GPU preference", |ui| {
+                egui::ComboBox::from_id_salt("re_gpupref")
+                    .width(205.0)
+                    .selected_text(draft.gpu_preference.map(|g| g.label()).unwrap_or("None"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.gpu_preference, None, "None");
+                        for pref in [
+                            GpuPreference::Auto,
+                            GpuPreference::PowerSaving,
+                            GpuPreference::HighPerformance,
+                        ] {
+                            ui.selectable_value(&mut draft.gpu_preference, Some(pref), pref.label());
+                        }
+                    });
+            });
+            form_row(ui, "Background timers", |ui| {
+                let label = match draft.keep_precise_timers {
+                    None => "Unchanged (Windows default)",
+                    Some(true) => "Keep precise (ignore throttling)",
+                    Some(false) => "Allow Windows timer throttling",
+                };
+                egui::ComboBox::from_id_salt("re_timers")
+                    .width(220.0)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.keep_precise_timers, None, "Unchanged (Windows default)");
+                        ui.selectable_value(&mut draft.keep_precise_timers, Some(true), "Keep precise (ignore throttling)");
+                        ui.selectable_value(&mut draft.keep_precise_timers, Some(false), "Allow Windows timer throttling");
+                    });
+            });
+
+            ui.add_space(6.0);
+            section_title(ui, "Automation & Flags");
+            ui.add_space(4.0);
+            form_row(ui, "Power plan", |ui| {
+                let cur_label = draft
+                    .power_plan_guid
+                    .as_deref()
+                    .and_then(|g| plans.iter().find(|p| p.guid.eq_ignore_ascii_case(g)).map(|p| p.name.clone()))
+                    .or_else(|| draft.power_plan_guid.clone())
+                    .unwrap_or_else(|| "None".into());
+                egui::ComboBox::from_id_salt("re_plan")
+                    .width(220.0)
+                    .selected_text(cur_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.power_plan_guid, None, "None");
+                        for p in &plans {
+                            ui.selectable_value(&mut draft.power_plan_guid, Some(p.guid.clone()), &p.name);
+                        }
+                    });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
+                fluent_toggle(ui, &mut draft.efficiency_mode, "EcoQoS");
+                fluent_toggle(ui, &mut draft.inherit_children, "Inherit children");
+                fluent_toggle(ui, &mut draft.keep_awake, "Keep awake");
+                fluent_toggle(ui, &mut draft.pinned, "Pinned (no trim)");
+                fluent_toggle(ui, &mut draft.instance_balancer, "Instance balancer");
+                fluent_toggle(ui, &mut draft.watchdog, "Watchdog");
+                fluent_toggle(ui, &mut draft.disallowed, "Disallowed (terminate)");
+            });
+            if draft.watchdog {
+                ui.add_space(4.0);
+                form_row(ui, "Watchdog args", |ui| {
+                    fluent_text_input(ui, &mut draft.watchdog_args, "Optional launch arguments", 220.0);
+                });
+            }
+            ui.add_space(4.0);
+            form_row(ui, "Description", |ui| {
+                fluent_text_input(ui, &mut draft.description, "Optional notes", 220.0);
+            });
+        };
 
         egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(560.0, 520.0))
+            .fixed_size(Vec2::new(win_w, max_h + 90.0))
             .open(&mut keep_open)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("rule_editor_scroll")
-                    .max_height(430.0)
+                    .max_height(max_h)
                     .show(ui, |ui| {
-                        form_row(ui, "Process name", |ui| {
-                            fluent_text_input(ui, &mut draft.process_name, "e.g. rustc or chrome*", 260.0);
-                        });
-                        form_row(ui, "Display name", |ui| {
-                            fluent_text_input(ui, &mut draft.name, "Optional friendly label", 260.0);
-                        });
-                        form_row(ui, "Enabled", |ui| {
-                            fluent_toggle(ui, &mut draft.enabled, "Rule active");
-                        });
-
-                        ui.add_space(6.0);
-                        section_title(ui, "CPU, Topology & Cap");
-                        ui.add_space(4.0);
-                        form_row(ui, "Priority", |ui| {
-                            egui::ComboBox::from_id_salt("re_prio")
-                                .width(150.0)
-                                .selected_text(draft.priority.map(|p| format!("{p:?}")).unwrap_or_else(|| "None".into()))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.priority, None, "None");
-                                    for p in [
-                                        PriorityClass::Idle, PriorityClass::BelowNormal, PriorityClass::Normal,
-                                        PriorityClass::AboveNormal, PriorityClass::High, PriorityClass::Realtime,
-                                    ] {
-                                        ui.selectable_value(&mut draft.priority, Some(p), format!("{p:?}"));
-                                    }
-                                });
-                        });
-                        form_row(ui, "CPU preset", |ui| {
-                            egui::ComboBox::from_id_salt("re_preset")
-                                .width(150.0)
-                                .selected_text(draft.cpu_preset.map(|p| p.label()).unwrap_or_else(|| "None".into()))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.cpu_preset, None, "None");
-                                    for p in [CpuPreset::All, CpuPreset::PCores, CpuPreset::ECores, CpuPreset::NoSmt] {
-                                        ui.selectable_value(&mut draft.cpu_preset, Some(p), p.label());
-                                    }
-                                    for g in &l3_groups {
-                                        let p = CpuPreset::L3Group(*g);
-                                        ui.selectable_value(&mut draft.cpu_preset, Some(p), p.label());
-                                    }
-                                });
-                        });
-                        form_row(ui, "Affinity mask", |ui| {
-                            fluent_text_input(ui, &mut draft.affinity_mask, "Hex e.g. 0xffffc", 150.0);
-                        });
-                        form_row(ui, "CPU sets", |ui| {
-                            fluent_text_input(ui, &mut draft.cpu_sets, "e.g. 0-3,8-11", 150.0);
-                        });
-                        form_row(ui, "CPU rate cap (%)", |ui| {
-                            fluent_text_input(ui, &mut draft.cpu_cap_pct, "1–100 (Job Object)", 150.0);
-                        });
-                        form_row(ui, "Ideal processor", |ui| {
-                            fluent_text_input(ui, &mut draft.ideal_processor, "CPU index (optional)", 150.0);
-                        });
-
-                        ui.add_space(6.0);
-                        section_title(ui, "I/O, Memory & GPU");
-                        ui.add_space(4.0);
-                        form_row(ui, "IO priority", |ui| {
-                            egui::ComboBox::from_id_salt("re_io")
-                                .width(150.0)
-                                .selected_text(draft.io_priority.map(|i| format!("{i:?}")).unwrap_or_else(|| "None".into()))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.io_priority, None, "None");
-                                    for io in [IoPriority::VeryLow, IoPriority::Low, IoPriority::Normal, IoPriority::High] {
-                                        ui.selectable_value(&mut draft.io_priority, Some(io), format!("{io:?}"));
-                                    }
-                                });
-                        });
-                        form_row(ui, "Memory priority", |ui| {
-                            egui::ComboBox::from_id_salt("re_mem")
-                                .width(150.0)
-                                .selected_text(draft.memory_priority.map(|m| format!("{m:?}")).unwrap_or_else(|| "None".into()))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.memory_priority, None, "None");
-                                    for m in [
-                                        MemoryPriority::VeryLow, MemoryPriority::Low, MemoryPriority::Medium,
-                                        MemoryPriority::BelowNormal, MemoryPriority::Normal,
-                                    ] {
-                                        ui.selectable_value(&mut draft.memory_priority, Some(m), format!("{m:?}"));
-                                    }
-                                });
-                        });
-                        form_row(ui, "Page priority", |ui| {
-                            egui::ComboBox::from_id_salt("re_page")
-                                .width(150.0)
-                                .selected_text(draft.page_priority.map(|p| p.to_string()).unwrap_or_else(|| "None".into()))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.page_priority, None, "None");
-                                    for pg in 1..=5u32 {
-                                        let lbl = match pg {
-                                            1 => "1 (Lowest)",
-                                            2 => "2 (Low)",
-                                            3 => "3 (Medium)",
-                                            4 => "4 (BelowNormal)",
-                                            _ => "5 (Normal)",
-                                        };
-                                        ui.selectable_value(&mut draft.page_priority, Some(pg), lbl);
-                                    }
-                                });
-                        });
-                        form_row(ui, "GPU priority", |ui| {
-                            egui::ComboBox::from_id_salt("re_gpu")
-                                .width(150.0)
-                                .selected_text(draft.gpu_priority.map(|g| format!("{g:?}")).unwrap_or_else(|| "None".into()))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.gpu_priority, None, "None");
-                                    for g in [
-                                        GpuPriority::Idle, GpuPriority::BelowNormal, GpuPriority::Normal,
-                                        GpuPriority::AboveNormal, GpuPriority::High, GpuPriority::Realtime,
-                                    ] {
-                                        ui.selectable_value(&mut draft.gpu_priority, Some(g), format!("{g:?}"));
-                                    }
-                                });
-                        });
-
-                        ui.add_space(6.0);
-                        section_title(ui, "Automation & Flags");
-                        ui.add_space(4.0);
-                        form_row(ui, "Power plan", |ui| {
-                            let cur_label = draft
-                                .power_plan_guid
-                                .as_deref()
-                                .and_then(|g| plans.iter().find(|p| p.guid.eq_ignore_ascii_case(g)).map(|p| p.name.clone()))
-                                .or_else(|| draft.power_plan_guid.clone())
-                                .unwrap_or_else(|| "None".into());
-                            egui::ComboBox::from_id_salt("re_plan")
-                                .width(240.0)
-                                .selected_text(cur_label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut draft.power_plan_guid, None, "None");
-                                    for p in &plans {
-                                        ui.selectable_value(&mut draft.power_plan_guid, Some(p.guid.clone()), &p.name);
-                                    }
-                                });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(16.0, 8.0);
-                            fluent_toggle(ui, &mut draft.efficiency_mode, "EcoQoS");
-                            fluent_toggle(ui, &mut draft.inherit_children, "Inherit children");
-                            fluent_toggle(ui, &mut draft.keep_awake, "Keep awake");
-                            fluent_toggle(ui, &mut draft.pinned, "Pinned (no trim)");
-                            fluent_toggle(ui, &mut draft.instance_balancer, "Instance balancer");
-                            fluent_toggle(ui, &mut draft.watchdog, "Watchdog");
-                            fluent_toggle(ui, &mut draft.disallowed, "Disallowed (terminate)");
-                        });
-                        if draft.watchdog {
-                            ui.add_space(4.0);
-                            form_row(ui, "Watchdog args", |ui| {
-                                fluent_text_input(ui, &mut draft.watchdog_args, "Optional launch arguments", 260.0);
+                        if two_col {
+                            ui.columns(2, |cols| {
+                                draw_identity_cpu(&mut cols[0], &mut draft);
+                                draw_io_flags(&mut cols[1], &mut draft);
                             });
+                        } else {
+                            draw_identity_cpu(ui, &mut draft);
+                            ui.add_space(8.0);
+                            draw_io_flags(ui, &mut draft);
                         }
-                        ui.add_space(4.0);
-                        form_row(ui, "Description", |ui| {
-                            fluent_text_input(ui, &mut draft.description, "Optional notes", 260.0);
-                        });
                     });
 
                 ui.add_space(8.0);
@@ -3238,6 +4797,106 @@ impl ThreadLodgeApp {
                     });
                 });
 
+                // Optional Mem Reduct / ISLC-style Memory Tools (manual buttons + optional auto-standby purge)
+                ui.add_space(12.0);
+                fluent_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        section_title(ui, "Memory Tools (Mem Reduct / ISLC)");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if self.is_admin { "Admin ready" } else { "Admin required" })
+                                    .font(font_semibold(11.5))
+                                    .color(if self.is_admin { STATUS_GREEN } else { STATUS_AMBER }),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Optional kernel memory list commands. Most helpful on 8–16 GB systems or leaky games; on 32–64 GB RAM, clearing standby cache can slow app relaunches.")
+                            .font(font_regular(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                    if let Some(ref sb) = self.cached_standby {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Standby {:.0} MB  |  Modified {:.0} MB  |  Free {:.0} MB  |  Zero {:.0} MB",
+                                sb.standby_mb, sb.modified_mb, sb.free_mb, sb.zero_mb
+                            ))
+                            .font(font_regular(12.0))
+                            .color(ACCENT_BLUE),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    let mut clean_act: Option<MemoryCleanAction> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for act in [
+                            MemoryCleanAction::CombinePages,
+                            MemoryCleanAction::LowPriorityStandby,
+                            MemoryCleanAction::StandbyList,
+                            MemoryCleanAction::FlushModified,
+                            MemoryCleanAction::EmptyWorkingSets,
+                        ] {
+                            if secondary_btn(ui, act.label()) {
+                                clean_act = Some(act);
+                            }
+                        }
+                    });
+                    if let Some(act) = clean_act {
+                        if !self.is_admin {
+                            self.require_admin_prompt(
+                                "Administrator Required",
+                                &format!("'{}' calls NtSetSystemInformation and requires Administrator privileges.", act.label()),
+                                autostart::admin_autostart_ps_command(None),
+                            );
+                        } else if matches!(
+                            act,
+                            MemoryCleanAction::EmptyWorkingSets
+                                | MemoryCleanAction::StandbyList
+                                | MemoryCleanAction::FlushModified
+                        ) {
+                            self.confirm_action = Some(ConfirmAction::MemoryClean(act));
+                        } else if self.bg_busy {
+                            self.status_line = "Another system action is still running...".into();
+                        } else {
+                            self.bg_busy = true;
+                            self.status_line = format!("Running {}...", act.label());
+                            let tx = self.bg_tx.clone();
+                            let ctx_bg = ui.ctx().clone();
+                            std::thread::spawn(move || {
+                                let res = run_memory_clean(act).map_err(|e| e.to_string());
+                                let _ = tx.send(BgResult::MemoryCleanDone(act, res));
+                                ctx_bg.request_repaint();
+                            });
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    changed |= fluent_toggle(
+                        ui,
+                        &mut self.cfg.smart_trim.auto_purge_standby,
+                        "Optional auto-purge standby list (ISLC mode, requires Admin)",
+                    );
+                    if self.cfg.smart_trim.auto_purge_standby {
+                        let mut avail_u32 = self.cfg.smart_trim.standby_purge_min_avail_mb as u32;
+                        form_row(ui, "Trigger free+zero < (MB)", |ui| {
+                            if responsive_slider_u32(ui, &mut avail_u32, 512..=8192) {
+                                self.cfg.smart_trim.standby_purge_min_avail_mb = avail_u32 as u64;
+                                changed = true;
+                            }
+                        });
+                        let mut sb_u32 = self.cfg.smart_trim.standby_purge_min_standby_mb as u32;
+                        form_row(ui, "Min standby (MB)", |ui| {
+                            if responsive_slider_u32(ui, &mut sb_u32, 1024..=32768) {
+                                self.cfg.smart_trim.standby_purge_min_standby_mb = sb_u32 as u64;
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+
                 if changed {
                     self.dirty = true;
                 }
@@ -3301,6 +4960,50 @@ impl ThreadLodgeApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if secondary_btn(ui, "Refresh Plans") {
                                 self.refresh_power_plans();
+                            }
+                            if self.cfg.settings.anti_stutter_prev_guid.is_some() {
+                                if secondary_btn(ui, "Restore Previous Plan") {
+                                    if self.bg_busy {
+                                        self.status_line = "Another system action is still running...".into();
+                                    } else {
+                                        self.bg_busy = true;
+                                        let owned = self.cfg.settings.anti_stutter_owned_guid.clone();
+                                        let prev = self.cfg.settings.anti_stutter_prev_guid.clone();
+                                        let tx = self.bg_tx.clone();
+                                        let ctx_bg = ui.ctx().clone();
+                                        std::thread::spawn(move || {
+                                            let res = restore_anti_stutter_plan(
+                                                owned.as_deref(),
+                                                prev.as_deref(),
+                                                true,
+                                            )
+                                            .map_err(|e| e.to_string());
+                                            let _ = tx.send(BgResult::AntiStutterRestored(res));
+                                            ctx_bg.request_repaint();
+                                        });
+                                    }
+                                }
+                            } else if secondary_btn(ui, "Anti-Stutter Plan") {
+                                if !self.is_admin {
+                                    self.require_admin_prompt(
+                                        "Administrator Required",
+                                        "Creating and configuring the Anti-Stutter power plan requires Administrator privileges.",
+                                        autostart::admin_autostart_ps_command(None),
+                                    );
+                                } else if self.bg_busy {
+                                    self.status_line = "Another system action is still running...".into();
+                                } else {
+                                    self.bg_busy = true;
+                                    let owned = self.cfg.settings.anti_stutter_owned_guid.clone();
+                                    let tx = self.bg_tx.clone();
+                                    let ctx_bg = ui.ctx().clone();
+                                    std::thread::spawn(move || {
+                                        let res = activate_anti_stutter_plan(owned.as_deref())
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(BgResult::AntiStutterActivated(res));
+                                        ctx_bg.request_repaint();
+                                    });
+                                }
                             }
                         });
                     });
@@ -3454,6 +5157,140 @@ impl ThreadLodgeApp {
             });
     }
 
+    fn ui_startup(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            page_header(ui, "Startup Apps", "Zero-WMI manager for HKCU, HKLM, and Startup folder entries");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if secondary_btn(ui, "Refresh") {
+                    self.startup_entries = list_startup_entries();
+                }
+            });
+        });
+
+        let mut toggle_idx: Option<(usize, bool)> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut need_hklm_elevate = false;
+        let mut copy_cmd: Option<String> = None;
+
+        fluent_card(ui, |ui| {
+            let total_w = (ui.available_width() - SCROLL_GUTTER).max(460.0);
+            let w_on = 54.0_f32;
+            let w_src = 76.0_f32;
+            let w_name = 190.0_f32;
+            let w_act = 44.0_f32;
+            let w_cmd = (total_w - w_on - w_src - w_name - w_act).max(120.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("startup_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, entry) in self.startup_entries.iter().enumerate() {
+                        let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(total_w, 36.0), Sense::click());
+                        if row_resp.hovered() {
+                            ui.painter().rect_filled(row_rect, CornerRadius::same(4), ROW_HOVER);
+                        } else if i % 2 == 1 {
+                            ui.painter().rect_filled(row_rect, CornerRadius::same(0), ROW_ALT);
+                        }
+                        ui.painter().line_segment(
+                            [pos2(row_rect.left(), row_rect.bottom()), pos2(row_rect.right(), row_rect.bottom())],
+                            Stroke::new(1.0_f32, ROW_DIVIDER),
+                        );
+
+                        let cmd = entry.command.clone();
+                        let writable = entry.writable;
+                        row_resp.context_menu(|ui| {
+                            ui.set_min_width(175.0);
+                            if menu_item_icon(ui, Some(MenuIcon::Copy), "Copy Command", false) {
+                                copy_cmd = Some(cmd.clone());
+                                ui.close_menu();
+                            }
+                            if writable {
+                                ui.separator();
+                                if menu_item_icon(ui, Some(MenuIcon::Trash), "Delete Entry", true) {
+                                    delete_idx = Some(i);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+
+                        let mut row_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(row_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        row_ui.spacing_mut().item_spacing.x = 0.0;
+
+                        cell(&mut row_ui, w_on, 36.0, Align::Min, |ui| {
+                            ui.add_space(6.0);
+                            let mut en = entry.enabled;
+                            if fluent_toggle(ui, &mut en, "") {
+                                if writable {
+                                    toggle_idx = Some((i, en));
+                                } else {
+                                    need_hklm_elevate = true;
+                                }
+                            }
+                        });
+                        cell(&mut row_ui, w_src, 36.0, Align::Min, |ui| {
+                            ui.label(
+                                RichText::new(entry.source)
+                                    .font(font_semibold(11.5))
+                                    .color(if entry.source == "HKLM" && !writable { STATUS_AMBER } else { ACCENT_BLUE }),
+                            );
+                        });
+                        cell(&mut row_ui, w_name, 36.0, Align::Min, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&entry.name).font(font_regular(13.0))).truncate());
+                        });
+                        cell(&mut row_ui, w_cmd, 36.0, Align::Min, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&entry.command).font(font_regular(11.5)).color(TEXT_SECONDARY)).truncate());
+                        });
+                        cell(&mut row_ui, w_act, 36.0, Align::Center, |ui| {
+                            three_dot_menu(ui, ("stmenu", i), |ui| {
+                                if menu_item_icon(ui, Some(MenuIcon::Copy), "Copy Command", false) {
+                                    copy_cmd = Some(cmd.clone());
+                                }
+                                if writable {
+                                    ui.separator();
+                                    if menu_item_icon(ui, Some(MenuIcon::Trash), "Delete Entry", true) {
+                                        delete_idx = Some(i);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+        });
+
+        if need_hklm_elevate {
+            self.require_admin_prompt(
+                "Administrator Required",
+                "Modifying HKLM startup entries requires Administrator privileges.",
+                autostart::admin_autostart_ps_command(None),
+            );
+        }
+        if let Some((i, en)) = toggle_idx
+            && let Some(entry) = self.startup_entries.get(i)
+        {
+            match set_startup_enabled(entry, en) {
+                Ok(()) => {
+                    self.status_line = format!("{} startup entry '{}'", if en { "Enabled" } else { "Disabled" }, entry.name);
+                    self.startup_entries = list_startup_entries();
+                }
+                Err(e) => self.status_line = format!("Startup error: {e}"),
+            }
+        }
+        if let Some(i) = delete_idx
+            && let Some(entry) = self.startup_entries.get(i)
+        {
+            self.confirm_action = Some(ConfirmAction::DeleteStartup(i, entry.name.clone()));
+        }
+        if let Some(c) = copy_cmd {
+            ui.ctx().copy_text(c.clone());
+            self.status_line = format!("Copied '{c}'");
+        }
+    }
+
     fn ui_telemetry(&mut self, ui: &mut egui::Ui) {
         let st = telemetry_status(&self.cfg.telemetry);
         let summary = summarize_usage(6, 8);
@@ -3471,8 +5308,7 @@ impl ThreadLodgeApp {
                         section_title(ui, "Telemetry Storage");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if danger_btn(ui, "Clear All") {
-                                let _ = clear_usage_log();
-                                self.status_line = "Cleared usage.jsonl".into();
+                                self.confirm_action = Some(ConfirmAction::ClearUsageLog);
                             }
                             if secondary_btn(ui, "Auto-Clean Now") {
                                 let n = prune_usage_log(self.cfg.telemetry.max_bytes, self.cfg.telemetry.retention_hours).unwrap_or(0);
@@ -3593,6 +5429,7 @@ impl ThreadLodgeApp {
         });
 
         let mut restore_target: Option<String> = None;
+        let mut delete_backup_target: Option<String> = None;
         let mut copy_name: Option<String> = None;
 
         fluent_card(ui, |ui| {
@@ -3649,6 +5486,11 @@ impl ThreadLodgeApp {
                                 copy_name = Some(bname.clone());
                                 ui.close_menu();
                             }
+                            ui.separator();
+                            if menu_item_icon(ui, Some(MenuIcon::Trash), "Delete Backup", true) {
+                                delete_backup_target = Some(bname.clone());
+                                ui.close_menu();
+                            }
                         });
 
                         let mut row_ui = ui.new_child(
@@ -3677,6 +5519,10 @@ impl ThreadLodgeApp {
                                 if menu_item_icon(ui, Some(MenuIcon::Copy), "Copy Filename", false) {
                                     copy_name = Some(bname.clone());
                                 }
+                                ui.separator();
+                                if menu_item_icon(ui, Some(MenuIcon::Trash), "Delete Backup", true) {
+                                    delete_backup_target = Some(bname.clone());
+                                }
                             });
                         });
                     }
@@ -3684,14 +5530,10 @@ impl ThreadLodgeApp {
         });
 
         if let Some(name) = restore_target {
-            match restore_backup(&name) {
-                Ok(cfg) => {
-                    self.cfg = cfg;
-                    self.status_line = format!("Restored {} rules from {name}", self.cfg.rules.len());
-                    self.refresh_backups();
-                }
-                Err(e) => self.status_line = format!("Restore failed: {e}"),
-            }
+            self.confirm_action = Some(ConfirmAction::RestoreBackup(name));
+        }
+        if let Some(name) = delete_backup_target {
+            self.confirm_action = Some(ConfirmAction::DeleteBackup(name));
         }
         if let Some(n) = copy_name {
             ui.ctx().copy_text(n.clone());
@@ -3960,7 +5802,7 @@ impl ThreadLodgeApp {
                 fluent_card(ui, |ui| {
                     section_title(ui, "Window, Tray & Startup");
                     ui.add_space(10.0);
-                    if fluent_toggle(ui, &mut self.autostart_on, "Start ThreadLodge with Windows (minimized to tray)") {
+                    if fluent_toggle(ui, &mut self.autostart_on, "Start ThreadLodge with Windows (standard, HKCU Run)") {
                         let res = if self.autostart_on { autostart::install(None) } else { autostart::remove() };
                         match res {
                             Ok(s) => {
@@ -3970,6 +5812,41 @@ impl ThreadLodgeApp {
                             Err(e) => {
                                 self.autostart_on = autostart::status().enabled;
                                 self.status_line = format!("Autostart error: {e}");
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if fluent_toggle(
+                        ui,
+                        &mut self.admin_autostart_on,
+                        "Start with Windows as Administrator (Task Scheduler, no UAC prompt)",
+                    ) {
+                        if !self.is_admin {
+                            self.admin_autostart_on = false;
+                            self.require_admin_prompt(
+                                "Admin Autostart Setup",
+                                "Registering a Task Scheduler logon task with HIGHEST privileges requires Administrator once. After that, ThreadLodge starts elevated automatically with no UAC prompt.",
+                                autostart::admin_autostart_ps_command(None),
+                            );
+                        } else {
+                            let res = if self.admin_autostart_on {
+                                autostart::install_admin(None)
+                            } else {
+                                autostart::remove_admin()
+                            };
+                            match res {
+                                Ok(s) => {
+                                    self.admin_autostart_on = s.enabled;
+                                    self.autostart_on = autostart::status().enabled;
+                                    self.status_line = format!(
+                                        "Admin autostart {}",
+                                        if s.enabled { "enabled (Task Scheduler)" } else { "disabled" }
+                                    );
+                                }
+                                Err(e) => {
+                                    self.admin_autostart_on = autostart::admin_status().enabled;
+                                    self.status_line = format!("Admin autostart error: {e}");
+                                }
                             }
                         }
                     }
@@ -4075,6 +5952,14 @@ impl ThreadLodgeApp {
                     if fluent_toggle(ui, &mut self.cfg.settings.debug_logging, "Enable debug logging") {
                         self.dirty = true;
                     }
+                    ui.add_space(4.0);
+                    if fluent_toggle(
+                        ui,
+                        &mut self.cfg.settings.hotkeys_enabled,
+                        "Enable global hotkeys (Ctrl+Shift+T show/hide, M guard, G game mode)",
+                    ) {
+                        self.dirty = true;
+                    }
                 });
 
                 ui.add_space(12.0);
@@ -4116,15 +6001,15 @@ impl ThreadLodgeApp {
                                 Err(e) => self.status_line = format!("Install error: {e}"),
                             }
                         }
+                        if !self.is_admin && secondary_btn(ui, "Restart as Admin") {
+                            self.require_admin_prompt(
+                                "Administrator Privileges",
+                                "Restart ThreadLodge as Administrator to unlock memory list tools, Anti-Stutter power plans, HKLM startup editing, and Task Scheduler admin autostart.",
+                                autostart::admin_autostart_ps_command(None),
+                            );
+                        }
                         if self.registered && danger_btn(ui, "Unregister") {
-                            match autostart::uninstall_app() {
-                                Ok(_) => {
-                                    self.registered = false;
-                                    self.autostart_on = false;
-                                    self.status_line = "Unregistered from Windows".into();
-                                }
-                                Err(e) => self.status_line = format!("Uninstall error: {e}"),
-                            }
+                            self.confirm_action = Some(ConfirmAction::UnregisterApp);
                         }
                     });
                     ui.add_space(10.0);
@@ -4132,7 +6017,7 @@ impl ThreadLodgeApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if danger_btn(ui, "Reset all settings to default") {
-                            self.confirm_reset_settings = true;
+                            self.confirm_action = Some(ConfirmAction::ResetSettings);
                         }
                         if self.dirty && primary_btn(ui, "Save Settings") {
                             self.save();

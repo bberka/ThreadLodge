@@ -3,9 +3,13 @@
 mod autostart;
 mod config;
 mod engine;
+mod gpu;
 mod gui;
+mod hotkeys;
 mod power;
 mod runtime;
+mod sensors;
+mod startup;
 mod telemetry;
 mod topology;
 mod tweaks;
@@ -15,10 +19,10 @@ use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use config::{
-    CpuPreset, GpuPriority, IoPriority, MemoryPriority, PresetKind, PriorityClass, Rule,
-    apply_preset, config_path, default_threadpilot_rules_path, export_backup,
-    import_threadpilot_rules, list_backups, load_config, make_rule_id, normalize_proc_name,
-    parse_cpu_sets, restore_backup, save_config,
+    CpuPreset, GpuPreference, GpuPriority, ImportSource, IoPriority, MemoryPriority, PresetKind,
+    PriorityClass, Rule, apply_preset, config_path, default_threadpilot_rules_path, export_backup,
+    import_rules, import_threadpilot_rules, list_backups, load_config, make_rule_id,
+    normalize_proc_name, parse_cpu_sets, restore_backup, save_config,
 };
 use engine::{append_log_bounded, apply_pass};
 use power::{list_power_plans, set_active_plan};
@@ -95,6 +99,19 @@ enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
+    /// Import rules from ThreadPilot JSON, Process Lasso INI, ThreadLodge JSON/Backup, or CSV.
+    Import {
+        /// Source format: auto, threadpilot, process-lasso, json, csv.
+        #[arg(long, default_value = "auto")]
+        source: String,
+        /// Path to the file to import (optional when auto-detecting ThreadPilot / Process Lasso / latest backup).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        include_disabled: bool,
+        #[arg(long)]
+        replace: bool,
+    },
     /// Import persistent_rules.json from ThreadPilot.
     ImportThreadpilot {
         #[arg(long)]
@@ -151,12 +168,15 @@ enum Commands {
         /// Also enable sign-in autostart (minimized to tray).
         #[arg(long)]
         autostart: bool,
+        /// Register autostart as Administrator via Task Scheduler (no UAC prompt at sign-in; requires Admin).
+        #[arg(long)]
+        admin: bool,
     },
     /// Unregister ThreadLodge from Windows (Add/Remove Programs, App Paths, Autostart).
     Uninstall,
     /// Show read-only hardware topology, timer resolution, memory pressure, and standby diagnostics.
     Diag,
-    /// Apply a one-click optimization preset (linux-smooth, gaming, battery, dev).
+    /// Apply a one-click optimization preset (responsive-desktop / linux-smooth, gaming, battery, dev).
     Preset {
         name: String,
     },
@@ -231,6 +251,10 @@ enum RulesAction {
         #[arg(long)]
         gpu_priority: Option<String>,
         #[arg(long)]
+        gpu_preference: Option<String>,
+        #[arg(long)]
+        keep_precise_timers: Option<bool>,
+        #[arg(long)]
         eco: Option<bool>,
         #[arg(long)]
         power_plan: Option<String>,
@@ -282,6 +306,15 @@ enum AutostartAction {
         command: Option<String>,
     },
     Remove,
+    /// Show Administrator Task Scheduler autostart status.
+    AdminStatus,
+    /// Register sign-in autostart as Administrator via Task Scheduler (no UAC prompt; requires Admin).
+    AdminEnable {
+        #[arg(long)]
+        exe: Option<String>,
+    },
+    /// Remove Administrator Task Scheduler autostart entry.
+    AdminDisable,
 }
 
 fn parse_mask(s: &str) -> Result<u64> {
@@ -450,6 +483,8 @@ fn main() -> Result<()> {
                 memory_priority,
                 page_priority,
                 gpu_priority,
+                gpu_preference,
+                keep_precise_timers,
                 eco,
                 power_plan,
                 instance_balancer,
@@ -491,6 +526,10 @@ fn main() -> Result<()> {
                     Some(s) => Some(GpuPriority::parse_loose(&s)?),
                     None => None,
                 };
+                let gpu_pref = match gpu_preference {
+                    Some(s) => Some(GpuPreference::parse_loose(&s)?),
+                    None => None,
+                };
                 let rule = Rule {
                     id: make_rule_id(&norm),
                     name: name.unwrap_or_else(|| format!("{norm} rule")),
@@ -507,6 +546,8 @@ fn main() -> Result<()> {
                     memory_priority: mem,
                     page_priority,
                     gpu_priority: gpu,
+                    gpu_preference: gpu_pref,
+                    keep_precise_timers,
                     efficiency_mode: eco,
                     power_plan_guid: power_plan,
                     instance_balancer,
@@ -585,7 +626,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Daemon { interval_ms, once } => {
-            let cfg = load_config()?;
+            let mut cfg = load_config()?;
             let poll = Duration::from_millis(interval_ms.unwrap_or(cfg.settings.poll_interval_ms));
             let mut rt = RuntimeEngine::default();
             append_log_bounded(
@@ -623,7 +664,7 @@ fn main() -> Result<()> {
                 }
                 thread::sleep(poll);
             }
-            rt.shutdown(cfg.settings.reset_changes_on_exit);
+            rt.shutdown(&mut cfg);
         }
         Commands::Backup { action } => match action {
             BackupAction::Export { label } => {
@@ -663,6 +704,9 @@ fn main() -> Result<()> {
                 AutostartAction::Status => autostart::status(),
                 AutostartAction::Install { command } => autostart::install(command.as_deref())?,
                 AutostartAction::Remove => autostart::remove()?,
+                AutostartAction::AdminStatus => autostart::admin_status(),
+                AutostartAction::AdminEnable { exe } => autostart::install_admin(exe.as_deref())?,
+                AutostartAction::AdminDisable => autostart::remove_admin()?,
             };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
@@ -672,6 +716,38 @@ fn main() -> Result<()> {
                 if let Some(cmd) = st.command {
                     println!("  Command: {cmd}");
                 }
+            }
+        }
+        Commands::Import {
+            source,
+            path,
+            include_disabled,
+            replace,
+        } => {
+            let src_kind = ImportSource::parse_loose(&source)?;
+            let src_path = match path {
+                Some(p) => p,
+                None => match src_kind.default_path() {
+                    Some(p) => p,
+                    None => bail!("Could not auto-locate {} file; pass --path", src_kind.label()),
+                },
+            };
+            let summary = import_rules(src_kind, &src_path, include_disabled, replace)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Imported {}/{} rules from {} [{}] (skipped disabled: {}).",
+                    summary.imported,
+                    summary.total_in_source,
+                    summary.source,
+                    summary.format_detected,
+                    summary.skipped_disabled
+                );
+                for w in &summary.warnings {
+                    println!("  warning: {w}");
+                }
+                println!("Pre-import backup: {}", summary.backup_created);
             }
         }
         Commands::ImportThreadpilot {
@@ -933,16 +1009,30 @@ fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Install { autostart: auto } => {
-            let st = autostart::install_app(auto)?;
+        Commands::Install { autostart: auto, admin } => {
+            let st = autostart::install_app(auto && !admin)?;
+            let admin_st = if admin {
+                Some(autostart::install_admin(Some(&st.exe_path))?)
+            } else {
+                None
+            };
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "install": st,
+                        "admin_autostart": admin_st,
+                    }))?
+                );
             } else {
                 println!("Installed ThreadLodge v{}", env!("CARGO_PKG_VERSION"));
-                println!("  Exe:       {}", st.exe_path);
-                println!("  Uninstall: {}", st.uninstall_key);
-                println!("  App Paths: {}", st.app_paths_key);
-                println!("  Autostart: {}", if st.autostart_enabled { "enabled" } else { "disabled" });
+                println!("  Exe:             {}", st.exe_path);
+                println!("  Uninstall:       {}", st.uninstall_key);
+                println!("  App Paths:       {}", st.app_paths_key);
+                println!("  Autostart:       {}", if st.autostart_enabled { "enabled" } else { "disabled" });
+                if let Some(a) = admin_st {
+                    println!("  Admin Autostart: {}", if a.enabled { "enabled (Task Scheduler)" } else { "disabled" });
+                }
             }
         }
         Commands::Uninstall => {
@@ -960,6 +1050,7 @@ fn main() -> Result<()> {
             let timer = timer_resolution_ms();
             let standby = standby_memory_info();
             let session = detect_session_state(None);
+            let sens = sensors::sample_once();
             if cli.json {
                 println!(
                     "{}",
@@ -977,14 +1068,31 @@ fn main() -> Result<()> {
                         "standby": standby,
                         "timer_resolution": timer,
                         "session_state": session,
+                        "sensors": sens,
                     }))?
                 );
             } else {
                 println!("ThreadLodge v{} Diagnostics (zero WMI)", env!("CARGO_PKG_VERSION"));
                 println!("  CPU Topology: {}", topo.summary());
+                if let Some(eff) = sens.cpu_effective_ghz {
+                    let base = sens.cpu_base_ghz.map(|b| format!(" (base {b:.2} GHz)")).unwrap_or_default();
+                    println!("  CPU Clock:    {eff:.2} GHz{base}");
+                }
+                if let Some(t) = sens.acpi_temp_c {
+                    println!("  ACPI Thermal: {t:.1} C");
+                }
+                if sens.gpu_available {
+                    let gt = sens.gpu_temp_c.map(|v| format!(" {v:.0}C")).unwrap_or_default();
+                    let gp = sens.gpu_power_w.map(|v| format!(" {v:.1}W")).unwrap_or_default();
+                    let gc = sens.gpu_clock_mhz.map(|v| format!(" {v} MHz")).unwrap_or_default();
+                    println!(
+                        "  GPU:          {} ({:.0}%{}{}{}, {:.0}/{:.0} MB VRAM)",
+                        sens.gpu_name, sens.gpu_util_pct, gt, gp, gc, sens.gpu_vram_used_mb, sens.gpu_vram_total_mb
+                    );
+                }
                 println!(
-                    "  Memory:       {}% used ({:.0} MB avail / {:.0} MB total)",
-                    mem.load_pct, mem.avail_mb, mem.total_mb
+                    "  Memory:       {}% used ({:.0} MB avail / {:.0} MB total, commit {:.1}/{:.1} GB)",
+                    mem.load_pct, mem.avail_mb, mem.total_mb, sens.commit_total_gb, sens.commit_limit_gb
                 );
                 if let Some(s) = standby {
                     println!(

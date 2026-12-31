@@ -1,4 +1,6 @@
-use crate::config::{GpuPriority, IoPriority, MemoryPriority, PriorityClass, Rule, normalize_proc_name};
+use crate::config::{
+    GpuPreference, GpuPriority, IoPriority, MemoryPriority, PriorityClass, Rule, normalize_proc_name,
+};
 use crate::topology::CpuTopology;
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -12,11 +14,51 @@ pub struct ProcessEntry {
     pub window_title: Option<String>,
     pub exe_path: Option<String>,
     pub threads: u32,
+    pub handles: u32,
     pub working_set_mb: f64,
     pub private_mb: f64,
     pub creation_time_100ns: u64,
     pub kernel_user_time_100ns: u64,
+    pub page_faults: u64,
+    pub io_bytes: u64,
     pub cpu_pct: f64,
+    pub page_faults_per_s: f64,
+    pub io_mb_s: f64,
+    pub gpu_pct: f64,
+    pub gpu_vram_mb: f64,
+    pub gpu_shared_mb: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CorePerfRaw {
+    pub idle_time: i64,
+    pub kernel_time: i64,
+    pub user_time: i64,
+    pub dpc_time: i64,
+    pub interrupt_time: i64,
+    pub interrupt_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryCleanAction {
+    CombinePages,
+    LowPriorityStandby,
+    StandbyList,
+    FlushModified,
+    EmptyWorkingSets,
+}
+
+impl MemoryCleanAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CombinePages => "Combine Physical Pages",
+            Self::LowPriorityStandby => "Purge Low-Priority Standby",
+            Self::StandbyList => "Purge Standby List",
+            Self::FlushModified => "Flush Modified Page List",
+            Self::EmptyWorkingSets => "Empty System Working Sets",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,8 +116,27 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, RECT,
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, RECT,
     };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegQueryValueExW,
+        RegSetValueExW,
+    };
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub(crate) fn RegCreateKeyExW(
+            h_key: HKEY,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut HKEY,
+            lpdw_disposition: *mut u32,
+        ) -> u32;
+    }
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
@@ -95,8 +156,25 @@ mod imp {
 
     const PROCESS_IO_PRIORITY: i32 = 33;
     const PROCESS_PAGE_PRIORITY: i32 = 39;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: i32 = 8;
     const SYSTEM_PROCESS_INFORMATION: i32 = 5;
     const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+    const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION: i32 = 130;
+    const MEMORY_EMPTY_WORKING_SETS: u32 = 2;
+    const MEMORY_FLUSH_MODIFIED_LIST: u32 = 3;
+    const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+    const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
+    const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
+    const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_SUCCESS_U32: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_MORE_DATA: u32 = 234;
+    const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_ELEVATION_CLASS: i32 = 20;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x00000002;
     const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
     const ES_CONTINUOUS: u32 = 0x80000000;
     const ES_SYSTEM_REQUIRED: u32 = 0x00000001;
@@ -156,6 +234,74 @@ mod imp {
         modified_page_count_page_file: usize,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LuidAndAttributes {
+        luid: Luid,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct TokenPrivileges {
+        privilege_count: u32,
+        privileges: [LuidAndAttributes; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SystemProcessorPerfInfo {
+        idle_time: i64,
+        kernel_time: i64,
+        user_time: i64,
+        dpc_time: i64,
+        interrupt_time: i64,
+        interrupt_count: u32,
+    }
+
+    #[repr(C)]
+    struct MemoryCombineInfoEx {
+        handle: HANDLE,
+        pages_combined: usize,
+        flags: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: HANDLE,
+            desired_access: u32,
+            token_handle: *mut HANDLE,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: HANDLE,
+            token_information_class: i32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn LookupPrivilegeValueW(
+            lp_system_name: *const u16,
+            lp_name: *const u16,
+            lp_luid: *mut Luid,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token_handle: HANDLE,
+            disable_all_privileges: i32,
+            new_state: *const TokenPrivileges,
+            buffer_length: u32,
+            previous_state: *mut TokenPrivileges,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtSetInformationProcess(
@@ -164,11 +310,23 @@ mod imp {
             process_information: *const c_void,
             process_information_length: u32,
         ) -> i32;
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: i32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
         fn NtQuerySystemInformation(
             system_information_class: i32,
             system_information: *mut c_void,
             system_information_length: u32,
             return_length: *mut u32,
+        ) -> i32;
+        fn NtSetSystemInformation(
+            system_information_class: i32,
+            system_information: *mut c_void,
+            system_information_length: u32,
         ) -> i32;
         fn NtQueryTimerResolution(
             minimum_resolution: *mut u32,
@@ -200,6 +358,7 @@ mod imp {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+        fn CommandLineToArgvW(lp_cmd_line: *const u16, p_num_args: *mut i32) -> *mut *mut u16;
     }
 
     #[link(name = "wtsapi32")]
@@ -245,6 +404,17 @@ mod imp {
             lp_job_object_info: *const c_void,
             cb_job_object_info_length: u32,
         ) -> i32;
+        fn GetLastError() -> u32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: HANDLE,
+            lp_creation_time: *mut FILETIME,
+            lp_exit_time: *mut FILETIME,
+            lp_kernel_time: *mut FILETIME,
+            lp_user_time: *mut FILETIME,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+        fn IsProcessCritical(h_process: HANDLE, critical: *mut i32) -> i32;
     }
 
     struct OwnedHandle(HANDLE);
@@ -907,20 +1077,650 @@ mod imp {
         });
     }
 
-    pub fn terminate_process(pid: u32) -> Result<()> {
+    fn handle_creation_time_100ns(handle: HANDLE) -> Result<u64> {
+        let mut creation: FILETIME = unsafe { zeroed() };
+        let mut exit: FILETIME = unsafe { zeroed() };
+        let mut kernel: FILETIME = unsafe { zeroed() };
+        let mut user: FILETIME = unsafe { zeroed() };
+        if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+            bail!("GetProcessTimes failed");
+        }
+        Ok(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+
+    fn is_process_critical_handle(handle: HANDLE) -> Result<bool> {
+        let mut critical = 0i32;
+        if unsafe { IsProcessCritical(handle, &mut critical) } == 0 {
+            bail!("IsProcessCritical check failed");
+        }
+        Ok(critical != 0)
+    }
+
+    fn handle_is_elevated(handle: HANDLE) -> Result<bool> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) } == 0 {
+            bail!("OpenProcessToken failed");
+        }
+        let tok = OwnedHandle(token);
+        let mut elev = 0u32;
+        let mut ret = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                tok.0,
+                TOKEN_ELEVATION_CLASS,
+                &mut elev as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret,
+            )
+        };
+        if ok == 0 {
+            bail!("GetTokenInformation(TokenElevation) failed");
+        }
+        Ok(elev != 0)
+    }
+
+    fn open_verified_process(
+        pid: u32,
+        expected_creation_100ns: u64,
+        extra_access: u32,
+    ) -> Result<OwnedHandle> {
         let self_pid = unsafe { GetCurrentProcessId() };
         if pid <= 4 || pid == self_pid {
             bail!("Refusing to terminate protected PID {pid}");
         }
-        let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        let raw = unsafe {
+            OpenProcess(extra_access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        };
         if raw.is_null() {
-            bail!("OpenProcess(TERMINATE) failed for PID {pid}");
+            bail!("OpenProcess failed for PID {pid}");
         }
         let handle = OwnedHandle(raw);
+        if expected_creation_100ns != 0 {
+            let actual = handle_creation_time_100ns(handle.0)?;
+            if actual != expected_creation_100ns {
+                bail!("PID {pid} was reused (creation time mismatch)");
+            }
+        }
+        if is_process_critical_handle(handle.0)? {
+            bail!("Refusing to terminate critical Windows process (PID {pid})");
+        }
+        Ok(handle)
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    fn query_process_args(handle: HANDLE) -> Vec<String> {
+        let mut needed = 0u32;
+        let _ = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 || needed > 128 * 1024 {
+            return Vec::new();
+        }
+        let words = (needed as usize).div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let st = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * size_of::<u64>()) as u32,
+                &mut needed,
+            )
+        };
+        if st != 0 {
+            return Vec::new();
+        }
+        let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+        if us.buffer.is_null() || us.length == 0 {
+            return Vec::new();
+        }
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + (needed as usize).min(buf.len() * size_of::<u64>());
+        let ptr_addr = us.buffer as usize;
+        let byte_len = us.length as usize;
+        if ptr_addr < buf_start || ptr_addr.saturating_add(byte_len) > buf_end {
+            return Vec::new();
+        }
+        let mut cmd_w: Vec<u16> = unsafe {
+            std::slice::from_raw_parts(us.buffer, byte_len / 2).to_vec()
+        };
+        cmd_w.push(0);
+        let mut argc = 0i32;
+        let argv = unsafe { CommandLineToArgvW(cmd_w.as_ptr(), &mut argc) };
+        if argv.is_null() || argc <= 1 {
+            if !argv.is_null() {
+                unsafe { LocalFree(argv as *mut c_void) };
+            }
+            return Vec::new();
+        }
+        let mut args = Vec::with_capacity((argc - 1) as usize);
+        for i in 1..argc {
+            let p = unsafe { *argv.add(i as usize) };
+            if p.is_null() {
+                continue;
+            }
+            let mut len = 0usize;
+            unsafe {
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                args.push(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+            }
+        }
+        unsafe { LocalFree(argv as *mut c_void) };
+        args
+    }
+
+    pub fn terminate_process_verified(pid: u32, expected_creation_100ns: u64) -> Result<()> {
+        let handle = open_verified_process(pid, expected_creation_100ns, PROCESS_TERMINATE)?;
         if unsafe { TerminateProcess(handle.0, 1) } == 0 {
             bail!("TerminateProcess failed for PID {pid}");
         }
         Ok(())
+    }
+
+    /// Terminates a process and its verified descendant tree bottom-up (checks creation times
+    /// against PID reuse, refuses critical/protected/self PIDs, and reports root/partial failures).
+    pub fn terminate_process_tree(
+        pid: u32,
+        expected_creation_100ns: u64,
+        procs: &[ProcessEntry],
+    ) -> Result<usize> {
+        let self_pid = unsafe { GetCurrentProcessId() };
+        if pid <= 4 || pid == self_pid {
+            bail!("Refusing to terminate protected PID {pid}");
+        }
+        let root_ct = if expected_creation_100ns != 0 {
+            expected_creation_100ns
+        } else {
+            procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .map(|p| p.creation_time_100ns)
+                .unwrap_or(0)
+        };
+        let by_pid: HashMap<u32, &ProcessEntry> = procs.iter().map(|p| (p.pid, p)).collect();
+        let mut to_kill: Vec<(u32, u64)> = Vec::new();
+        let mut stack: Vec<(u32, u64)> = vec![(pid, root_ct)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((cur_pid, cur_ct)) = stack.pop() {
+            if cur_pid <= 4 || cur_pid == self_pid || !seen.insert(cur_pid) {
+                continue;
+            }
+            to_kill.push((cur_pid, cur_ct));
+            for p in procs {
+                if p.parent_pid == cur_pid
+                    && !seen.contains(&p.pid)
+                    && p.creation_time_100ns != 0
+                    && (cur_ct == 0 || p.creation_time_100ns >= cur_ct)
+                {
+                    stack.push((p.pid, p.creation_time_100ns));
+                }
+            }
+        }
+        let _ = by_pid;
+        let mut killed = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut root_err: Option<String> = None;
+        for (target_pid, target_ct) in to_kill.into_iter().rev() {
+            match terminate_process_verified(target_pid, target_ct) {
+                Ok(()) => killed += 1,
+                Err(e) => {
+                    if target_pid == pid {
+                        root_err = Some(e.to_string());
+                    } else {
+                        failed.push(format!("PID {target_pid}: {e}"));
+                    }
+                }
+            }
+        }
+        if let Some(re) = root_err {
+            bail!("Root process PID {pid} survived ({killed} child(ren) terminated): {re}");
+        }
+        if !failed.is_empty() {
+            bail!(
+                "Terminated {killed} process(es), but {} child(ren) failed ({})",
+                failed.len(),
+                failed[0]
+            );
+        }
+        Ok(killed)
+    }
+
+    pub fn open_file_location(exe_path: &str) -> Result<()> {
+        let p = std::path::Path::new(exe_path);
+        if !p.exists() {
+            bail!("File does not exist: {exe_path}");
+        }
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{exe_path}"))
+            .spawn()?;
+        Ok(())
+    }
+
+    pub fn restart_process(
+        pid: u32,
+        expected_creation_100ns: u64,
+        exe_path: &str,
+    ) -> Result<()> {
+        let p = std::path::Path::new(exe_path);
+        if !p.exists() {
+            bail!("Executable not found: {exe_path}");
+        }
+        let handle = open_verified_process(
+            pid,
+            expected_creation_100ns,
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+        )?;
+        // Never silently elevate a non-elevated app when ThreadLodge is running as Administrator.
+        if is_elevated() {
+            match handle_is_elevated(handle.0) {
+                Ok(true) => {}
+                Ok(false) => {
+                    bail!(
+                        "Refusing to restart non-elevated app from an elevated ThreadLodge (would grant admin rights)"
+                    );
+                }
+                Err(e) => {
+                    bail!("Refusing to restart PID {pid}: could not verify token elevation ({e})");
+                }
+            }
+        }
+        let args = query_process_args(handle.0);
+        if unsafe { TerminateProcess(handle.0, 1) } == 0 {
+            bail!("TerminateProcess failed for PID {pid}");
+        }
+        // Wait up to 5 seconds on the verified process handle for clean exit.
+        let wait_rc = unsafe { WaitForSingleObject(handle.0, 5000) };
+        if wait_rc == 0x0000_0102 {
+            // WAIT_TIMEOUT
+            bail!("Timed out waiting for PID {pid} to exit; did not relaunch");
+        }
+        let mut cmd = std::process::Command::new(exe_path);
+        if !args.is_empty() {
+            cmd.args(&args);
+        }
+        if let Some(dir) = p.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn()?;
+        Ok(())
+    }
+
+    /// Per-process timer-resolution exemption (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4`).
+    /// When `keep_precise` is true, Windows honors high-res timer requests even when minimized/occluded.
+    pub fn set_process_ignore_timer_res(pid: u32, keep_precise: bool) -> Result<()> {
+        let raw = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            bail!("OpenProcess failed for PID {pid}");
+        }
+        let handle = OwnedHandle(raw);
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: if keep_precise {
+                0
+            } else {
+                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            },
+        };
+        let ok = unsafe {
+            SetProcessInformation(
+                handle.0,
+                ProcessPowerThrottling,
+                &state as *const _ as *const c_void,
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        if ok == 0 {
+            bail!("SetProcessInformation(IGNORE_TIMER_RESOLUTION) failed for PID {pid}");
+        }
+        Ok(())
+    }
+
+    /// Sets per-app Windows GPU preference (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`).
+    /// No admin required; takes effect on next launch of the application.
+    pub fn set_app_gpu_preference(exe_path: &str, pref: GpuPreference) -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let sub: Vec<u16> = OsStr::new(r"Software\Microsoft\DirectX\UserGpuPreferences")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let name: Vec<u16> = OsStr::new(exe_path).encode_wide().chain(Some(0)).collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let mut disp = 0u32;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            )
+        };
+        if rc != 0 {
+            bail!("RegCreateKeyExW failed ({rc})");
+        }
+        let existing = (|| -> Result<String> {
+            let mut len = 0u32;
+            let mut ty = 0u32;
+            let qrc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &mut ty,
+                    std::ptr::null_mut(),
+                    &mut len,
+                )
+            };
+            if qrc == ERROR_FILE_NOT_FOUND {
+                return Ok(String::new());
+            }
+            if qrc != 0 && qrc != ERROR_MORE_DATA {
+                bail!("RegQueryValueExW failed ({qrc}); refusing to overwrite existing value");
+            }
+            if ty != REG_SZ {
+                bail!("Unexpected registry value type ({ty}); refusing to overwrite existing value");
+            }
+            for _ in 0..3 {
+                let units = ((len as usize) / 2).max(1) + 1;
+                let mut buf = vec![0u16; units];
+                let mut out_len = (buf.len() * 2) as u32;
+                let mut out_ty = 0u32;
+                let rrc = unsafe {
+                    RegQueryValueExW(
+                        hkey,
+                        name.as_ptr(),
+                        std::ptr::null(),
+                        &mut out_ty,
+                        buf.as_mut_ptr() as *mut u8,
+                        &mut out_len,
+                    )
+                };
+                if rrc == ERROR_MORE_DATA {
+                    len = out_len;
+                    continue;
+                }
+                if rrc != 0 {
+                    bail!("RegQueryValueExW failed ({rrc}); refusing to overwrite existing value");
+                }
+                if out_ty != REG_SZ {
+                    bail!("Unexpected registry value type ({out_ty}); refusing to overwrite existing value");
+                }
+                let got_units = (out_len as usize / 2).min(buf.len());
+                let end = buf[..got_units].iter().position(|&c| c == 0).unwrap_or(got_units);
+                return Ok(String::from_utf16_lossy(&buf[..end]));
+            }
+            bail!("Registry value changed repeatedly while reading; aborting")
+        })();
+        let existing = match existing {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { RegCloseKey(hkey) };
+                return Err(e);
+            }
+        };
+        let mut parts: Vec<String> = existing
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("GpuPreference="))
+            .map(String::from)
+            .collect();
+        parts.push(format!("GpuPreference={}", pref.to_pref_num()));
+        let mut val_str = parts.join(";");
+        val_str.push(';');
+        let val_u16: Vec<u16> = OsStr::new(&val_str).encode_wide().chain(Some(0)).collect();
+        let wrc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                val_u16.as_ptr() as *const u8,
+                (val_u16.len() * 2) as u32,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if wrc != 0 {
+            bail!("RegSetValueExW failed ({wrc})");
+        }
+        Ok(())
+    }
+
+    pub fn is_elevated() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let tok = OwnedHandle(token);
+        let mut elev = 0u32;
+        let mut ret = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                tok.0,
+                TOKEN_ELEVATION_CLASS,
+                &mut elev as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret,
+            )
+        };
+        ok != 0 && elev != 0
+    }
+
+    struct PrivilegeGuard {
+        token: OwnedHandle,
+        previous: TokenPrivileges,
+        restore: bool,
+    }
+
+    impl Drop for PrivilegeGuard {
+        fn drop(&mut self) {
+            if self.restore && self.previous.privilege_count > 0 {
+                unsafe {
+                    AdjustTokenPrivileges(
+                        self.token.0,
+                        0,
+                        &self.previous,
+                        size_of::<TokenPrivileges>() as u32,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn enable_privilege(priv_name: &str) -> Result<PrivilegeGuard> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        } == 0
+        {
+            bail!("OpenProcessToken failed");
+        }
+        let tok = OwnedHandle(token);
+        let wide: Vec<u16> = OsStr::new(priv_name).encode_wide().chain(Some(0)).collect();
+        let mut luid = Luid::default();
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), wide.as_ptr(), &mut luid) } == 0 {
+            bail!("LookupPrivilegeValueW({priv_name}) failed");
+        }
+        let tp = TokenPrivileges {
+            privilege_count: 1,
+            privileges: [LuidAndAttributes {
+                luid,
+                attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let mut prev = TokenPrivileges {
+            privilege_count: 0,
+            privileges: [LuidAndAttributes {
+                luid: Luid::default(),
+                attributes: 0,
+            }],
+        };
+        let mut ret_len = 0u32;
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                tok.0,
+                0,
+                &tp,
+                size_of::<TokenPrivileges>() as u32,
+                &mut prev,
+                &mut ret_len,
+            )
+        };
+        let err = unsafe { GetLastError() };
+        if ok == 0 || err == ERROR_NOT_ALL_ASSIGNED || err != ERROR_SUCCESS_U32 {
+            bail!("AdjustTokenPrivileges({priv_name}) failed (error {err}) — run as Administrator");
+        }
+        Ok(PrivilegeGuard {
+            token: tok,
+            previous: prev,
+            restore: prev.privilege_count > 0,
+        })
+    }
+
+    /// Runs a manual Mem Reduct-style kernel memory list command (requires Administrator).
+    /// Returns estimated MB freed (`avail_after - avail_before`).
+    pub fn run_memory_clean(action: MemoryCleanAction) -> Result<f64> {
+        if !is_elevated() {
+            bail!("Administrator privileges required for {}", action.label());
+        }
+        let before = memory_status().avail_mb;
+        match action {
+            MemoryCleanAction::CombinePages => {
+                let _priv = enable_privilege("SeProfileSingleProcessPrivilege")?;
+                let mut info = MemoryCombineInfoEx {
+                    handle: std::ptr::null_mut(),
+                    pages_combined: 0,
+                    flags: 0,
+                };
+                let st = unsafe {
+                    NtSetSystemInformation(
+                        SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION,
+                        &mut info as *mut _ as *mut c_void,
+                        size_of::<MemoryCombineInfoEx>() as u32,
+                    )
+                };
+                if st != 0 {
+                    bail!("CombinePages failed (NTSTATUS 0x{st:08x})");
+                }
+            }
+            MemoryCleanAction::EmptyWorkingSets => {
+                let _priv1 = enable_privilege("SeProfileSingleProcessPrivilege")?;
+                let _priv2 = enable_privilege("SeIncreaseQuotaPrivilege").ok();
+                let mut cmd = MEMORY_EMPTY_WORKING_SETS;
+                let st = unsafe {
+                    NtSetSystemInformation(
+                        SYSTEM_MEMORY_LIST_INFORMATION,
+                        &mut cmd as *mut u32 as *mut c_void,
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if st != 0 {
+                    bail!("EmptyWorkingSets failed (NTSTATUS 0x{st:08x})");
+                }
+            }
+            MemoryCleanAction::FlushModified => {
+                let _priv = enable_privilege("SeProfileSingleProcessPrivilege")?;
+                let mut cmd = MEMORY_FLUSH_MODIFIED_LIST;
+                let st = unsafe {
+                    NtSetSystemInformation(
+                        SYSTEM_MEMORY_LIST_INFORMATION,
+                        &mut cmd as *mut u32 as *mut c_void,
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if st != 0 {
+                    bail!("FlushModified failed (NTSTATUS 0x{st:08x})");
+                }
+            }
+            MemoryCleanAction::StandbyList => {
+                let _priv = enable_privilege("SeProfileSingleProcessPrivilege")?;
+                let mut cmd = MEMORY_PURGE_STANDBY_LIST;
+                let st = unsafe {
+                    NtSetSystemInformation(
+                        SYSTEM_MEMORY_LIST_INFORMATION,
+                        &mut cmd as *mut u32 as *mut c_void,
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if st != 0 {
+                    bail!("PurgeStandbyList failed (NTSTATUS 0x{st:08x})");
+                }
+            }
+            MemoryCleanAction::LowPriorityStandby => {
+                let _priv = enable_privilege("SeProfileSingleProcessPrivilege")?;
+                let mut cmd = MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST;
+                let st = unsafe {
+                    NtSetSystemInformation(
+                        SYSTEM_MEMORY_LIST_INFORMATION,
+                        &mut cmd as *mut u32 as *mut c_void,
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if st != 0 {
+                    bail!("PurgeLowPriorityStandby failed (NTSTATUS 0x{st:08x})");
+                }
+            }
+        }
+        let after = memory_status().avail_mb;
+        Ok(((after - before).max(0.0) * 10.0).round() / 10.0)
+    }
+
+    pub fn query_per_core_perf() -> Vec<CorePerfRaw> {
+        let mut info: SYSTEM_INFO = unsafe { zeroed() };
+        unsafe { GetSystemInfo(&mut info) };
+        let cpus = info.dwNumberOfProcessors.max(1) as usize;
+        let mut raw = vec![SystemProcessorPerfInfo::default(); cpus];
+        let mut ret_len = 0u32;
+        let st = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                raw.as_mut_ptr() as *mut c_void,
+                (cpus * size_of::<SystemProcessorPerfInfo>()) as u32,
+                &mut ret_len,
+            )
+        };
+        if st != 0 {
+            return Vec::new();
+        }
+        let count = (ret_len as usize / size_of::<SystemProcessorPerfInfo>()).min(cpus);
+        raw[..count]
+            .iter()
+            .map(|r| CorePerfRaw {
+                idle_time: r.idle_time,
+                kernel_time: r.kernel_time,
+                user_time: r.user_time,
+                dpc_time: r.dpc_time,
+                interrupt_time: r.interrupt_time,
+                interrupt_count: r.interrupt_count,
+            })
+            .collect()
     }
 
     pub fn system_stats() -> SystemStats {
@@ -994,9 +1794,13 @@ mod imp {
         //  64: ImageName.Buffer (usize ptr)
         //  80: UniqueProcessId (usize)
         //  88: InheritedFromUniqueProcessId (usize)
+        //  96: HandleCount (u32)
+        // 128: PageFaultCount (u32)
         // 144: WorkingSetSize (usize bytes)
         // 200: PrivatePageCount (usize bytes)
-        const MIN_ENTRY: usize = 208;
+        // 232: ReadTransferCount (i64 bytes)
+        // 240: WriteTransferCount (i64 bytes)
+        const MIN_ENTRY: usize = 256;
         let read_u16 = |o: usize| u16::from_le_bytes(buf[o..o + 2].try_into().unwrap());
         let read_u32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
         let read_u64 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
@@ -1013,8 +1817,12 @@ mod imp {
             let img_ptr = read_u64(offset + 64) as *const u16;
             let pid = read_u64(offset + 80) as u32;
             let parent_pid = read_u64(offset + 88) as u32;
+            let handles = read_u32(offset + 96);
+            let page_faults = read_u32(offset + 128) as u64;
             let ws_bytes = read_u64(offset + 144) as f64;
             let priv_bytes = read_u64(offset + 200) as f64;
+            let io_read = read_u64(offset + 232);
+            let io_write = read_u64(offset + 240);
 
             let name = if pid == 0 {
                 "[System Process]".into()
@@ -1041,11 +1849,19 @@ mod imp {
                 window_title,
                 exe_path,
                 threads,
+                handles,
                 working_set_mb: ((ws_bytes / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
                 private_mb: ((priv_bytes / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
                 creation_time_100ns: creation_time,
                 kernel_user_time_100ns: kernel_time.saturating_add(user_time),
+                page_faults,
+                io_bytes: io_read.saturating_add(io_write),
                 cpu_pct: 0.0,
+                page_faults_per_s: 0.0,
+                io_mb_s: 0.0,
+                gpu_pct: 0.0,
+                gpu_vram_mb: 0.0,
+                gpu_shared_mb: 0.0,
             });
 
             if next_off == 0 {
@@ -1104,6 +1920,12 @@ mod imp {
             if let Some(gpu) = rule.gpu_priority {
                 outcome.applied.push(format!("gpu_priority={gpu:?} (dry-run)"));
             }
+            if let Some(gp) = rule.gpu_preference {
+                outcome.applied.push(format!("gpu_preference={gp:?} (dry-run)"));
+            }
+            if let Some(pt) = rule.keep_precise_timers {
+                outcome.applied.push(format!("keep_precise_timers={pt} (dry-run)"));
+            }
             if let Some(eff) = rule.efficiency_mode {
                 outcome.applied.push(format!("efficiency_mode={eff} (dry-run)"));
             }
@@ -1111,7 +1933,7 @@ mod imp {
         }
 
         if rule.disallowed.unwrap_or(false) {
-            match terminate_process(proc_entry.pid) {
+            match terminate_process_verified(proc_entry.pid, proc_entry.creation_time_100ns) {
                 Ok(()) => outcome.applied.push("terminated (disallowed)".into()),
                 Err(e) => outcome.errors.push(e.to_string()),
             }
@@ -1205,6 +2027,26 @@ mod imp {
             }
         }
 
+        if let Some(gp) = rule.gpu_preference {
+            if let Some(ref exe) = proc_entry.exe_path {
+                match set_app_gpu_preference(exe, gp) {
+                    Ok(()) => outcome.applied.push(format!("gpu_pref={gp:?}")),
+                    Err(e) => outcome.errors.push(e.to_string()),
+                }
+            } else {
+                outcome
+                    .errors
+                    .push("gpu_preference requires executable path (unavailable)".into());
+            }
+        }
+
+        if let Some(pt) = rule.keep_precise_timers {
+            match set_process_ignore_timer_res(proc_entry.pid, pt) {
+                Ok(()) => outcome.applied.push(format!("keep_precise_timers={pt}")),
+                Err(e) => outcome.errors.push(e.to_string()),
+            }
+        }
+
         if let Some(enable_eco) = rule.efficiency_mode {
             match set_process_eco_mode(proc_entry.pid, enable_eco) {
                 Ok(()) => outcome.applied.push(format!("efficiency_mode={enable_eco}")),
@@ -1213,6 +2055,103 @@ mod imp {
         }
 
         outcome
+    }
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_custom_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    pub fn pick_open_file(title: &str) -> Option<String> {
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+
+        let filter: Vec<u16> = "Rule Files (*.json;*.ini;*.csv)\0*.json;*.ini;*.csv\0JSON Files (*.json)\0*.json\0Process Lasso (*.ini)\0*.ini\0CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let mut title_w: Vec<u16> = title.encode_utf16().collect();
+        title_w.push(0);
+        let mut file_buf = vec![0u16; 4096];
+
+        let mut ofn: OpenFileNameW = unsafe { zeroed() };
+        ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
+        ofn.lpstr_filter = filter.as_ptr();
+        ofn.n_filter_index = 1;
+        ofn.lpstr_file = file_buf.as_mut_ptr();
+        ofn.n_max_file = file_buf.len() as u32;
+        ofn.lpstr_title = title_w.as_ptr();
+        ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..end]);
+        (!path.is_empty()).then_some(path)
+    }
+
+    pub fn relaunch_elevated(args: &str) -> Result<()> {
+        const SW_SHOWNORMAL: i32 = 1;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+        let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        let verb = to_w("runas");
+        let file = to_w(&exe);
+        let params = to_w(args);
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            bail!("Elevation was cancelled or refused (code {rc})");
+        }
+        Ok(())
     }
 }
 
@@ -1250,7 +2189,18 @@ mod imp {
     pub fn set_process_memory_priority(_pid: u32, _mem: MemoryPriority) -> Result<()> { bail!("not_windows") }
     pub fn trim_working_set(_pid: u32) -> Result<f64> { bail!("not_windows") }
     pub fn set_process_cpu_set_ids(_pid: u32, _ids: &[u32]) -> Result<u32> { bail!("not_windows") }
+    pub fn set_process_ignore_timer_res(_pid: u32, _k: bool) -> Result<()> { bail!("not_windows") }
+    pub fn set_app_gpu_preference(_exe: &str, _p: GpuPreference) -> Result<()> { bail!("not_windows") }
+    pub fn open_file_location(_exe: &str) -> Result<()> { bail!("not_windows") }
+    pub fn terminate_process_verified(_pid: u32, _expected_creation_100ns: u64) -> Result<()> { bail!("not_windows") }
+    pub fn terminate_process_tree(_pid: u32, _expected_creation_100ns: u64, _procs: &[ProcessEntry]) -> Result<usize> { bail!("not_windows") }
+    pub fn restart_process(_pid: u32, _expected_creation_100ns: u64, _exe: &str) -> Result<()> { bail!("not_windows") }
+    pub fn is_elevated() -> bool { false }
+    pub fn run_memory_clean(_action: MemoryCleanAction) -> Result<f64> { bail!("not_windows") }
+    pub fn query_per_core_perf() -> Vec<CorePerfRaw> { Vec::new() }
     pub fn prune_job_handles(_live: &std::collections::HashSet<(u32, u64)>) {}
+    pub fn pick_open_file(_title: &str) -> Option<String> { None }
+    pub fn relaunch_elevated(_args: &str) -> Result<()> { bail!("not_windows") }
     pub fn apply_rule_to_process(proc_entry: &ProcessEntry, rule: &Rule, _dry_run: bool) -> ApplyOutcome {
         ApplyOutcome {
             pid: proc_entry.pid,
@@ -1265,9 +2215,14 @@ mod imp {
 
 pub use imp::{
     apply_rule_to_process, detect_session_state, foreground_pid, get_process_priority,
-    idle_duration_secs, list_processes, memory_status, prune_job_handles, set_keep_awake,
-    set_process_affinity, set_process_cpu_set_ids,
-    set_process_eco_mode, set_process_io_priority, set_process_memory_priority,
-    set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
-    show_own_window, standby_memory_info, system_stats, timer_resolution_ms, trim_working_set,
+    idle_duration_secs, is_elevated, list_processes, memory_status, open_file_location,
+    pick_open_file, prune_job_handles, query_per_core_perf, relaunch_elevated, restart_process,
+    run_memory_clean,
+    set_app_gpu_preference, set_keep_awake, set_process_affinity, set_process_cpu_set_ids,
+    set_process_eco_mode, set_process_ignore_timer_res, set_process_io_priority,
+    set_process_memory_priority, set_process_page_priority, set_process_priority,
+    set_process_priority_boost_disabled, show_own_window, standby_memory_info, system_stats,
+    terminate_process_tree, terminate_process_verified, timer_resolution_ms, trim_working_set,
 };
+#[cfg(windows)]
+pub(crate) use imp::RegCreateKeyExW;

@@ -257,6 +257,97 @@ mod imp {
             false
         }
     }
+
+    const ADMIN_TASK_NAME: &str = "ThreadLodge";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn run_schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("schtasks")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    }
+
+    pub fn admin_autostart_ps_command(exe_override: Option<&str>) -> String {
+        let exe = exe_override
+            .map(String::from)
+            .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| {
+                default_install_dir()
+                    .join("threadlodge.exe")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        format!(
+            "schtasks /Create /TN \"{ADMIN_TASK_NAME}\" /TR \"`\"{exe}`\" gui --guard --minimized\" /SC ONLOGON /RL HIGHEST /F"
+        )
+    }
+
+    pub fn admin_status() -> AutostartStatus {
+        let out = run_schtasks(&["/Query", "/TN", ADMIN_TASK_NAME, "/FO", "LIST", "/V"]);
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let cmd = text
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("Task To Run:").map(|v| v.trim().to_string()));
+                AutostartStatus {
+                    enabled: true,
+                    command: cmd,
+                    registry_key: format!("TaskScheduler\\{ADMIN_TASK_NAME} (/RL HIGHEST)"),
+                }
+            }
+            _ => AutostartStatus {
+                enabled: false,
+                command: None,
+                registry_key: format!("TaskScheduler\\{ADMIN_TASK_NAME} (/RL HIGHEST)"),
+            },
+        }
+    }
+
+    pub fn install_admin(exe_override: Option<&str>) -> Result<AutostartStatus> {
+        let exe = match exe_override {
+            Some(s) => s.to_string(),
+            None => std::env::current_exe()?.to_string_lossy().into_owned(),
+        };
+        let tr = format!("\"{exe}\" gui --guard --minimized");
+        let out = run_schtasks(&[
+            "/Create",
+            "/TN",
+            ADMIN_TASK_NAME,
+            "/TR",
+            &tr,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            "/F",
+        ])?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if err.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err
+            };
+            bail!("Task Scheduler registration failed (requires Administrator): {msg}");
+        }
+        // Remove the standard HKCU Run entry so ThreadLodge doesn't start twice at logon.
+        let _ = remove();
+        Ok(admin_status())
+    }
+
+    pub fn remove_admin() -> Result<AutostartStatus> {
+        let out = run_schtasks(&["/Delete", "/TN", ADMIN_TASK_NAME, "/F"])?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !err.to_ascii_lowercase().contains("cannot find") {
+                bail!("Task Scheduler delete failed: {err}");
+            }
+        }
+        Ok(admin_status())
+    }
 }
 
 #[cfg(not(windows))]
@@ -284,6 +375,25 @@ mod imp {
     pub fn is_registered() -> bool {
         false
     }
+    pub fn admin_autostart_ps_command(_: Option<&str>) -> String {
+        String::new()
+    }
+    pub fn admin_status() -> AutostartStatus {
+        AutostartStatus {
+            enabled: false,
+            command: None,
+            registry_key: "unsupported".into(),
+        }
+    }
+    pub fn install_admin(_: Option<&str>) -> Result<AutostartStatus> {
+        bail!("Admin autostart is only implemented on Windows")
+    }
+    pub fn remove_admin() -> Result<AutostartStatus> {
+        Ok(admin_status())
+    }
 }
 
-pub use imp::{install, install_app, is_registered, remove, status, uninstall_app};
+pub use imp::{
+    admin_autostart_ps_command, admin_status, install, install_admin, install_app, is_registered,
+    remove, remove_admin, status, uninstall_app,
+};

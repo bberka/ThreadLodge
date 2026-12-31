@@ -2,15 +2,17 @@ use crate::config::{
     Config, CpuPreset, GameBoostMode, IoPriority, PriorityClass, app_data_dir, normalize_proc_name,
 };
 use crate::engine::{PidCache, apply_pass_with_procs};
+use crate::gpu::{GpuMonitor, GpuProcStats};
 use crate::power::{get_active_plan_guid, set_active_plan};
 use crate::telemetry::TelemetryLogger;
 use crate::topology::CpuTopology;
 use crate::win::{
-    ProcessEntry, SessionState, detect_session_state, foreground_pid, get_process_priority,
-    idle_duration_secs, list_processes, memory_status, prune_job_handles, set_keep_awake,
+    CorePerfRaw, MemoryCleanAction, ProcessEntry, SessionState, detect_session_state,
+    foreground_pid, get_process_priority, idle_duration_secs, is_elevated, list_processes,
+    memory_status, prune_job_handles, query_per_core_perf, run_memory_clean, set_keep_awake,
     set_process_affinity, set_process_cpu_set_ids, set_process_eco_mode, set_process_io_priority,
     set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
-    system_stats, trim_working_set,
+    standby_memory_info, system_stats, trim_working_set,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -101,7 +103,7 @@ struct BoostedFg {
 
 #[derive(Debug, Default)]
 pub struct CpuTracker {
-    prev: HashMap<u32, (u64, u64)>, // pid -> (creation_time, kernel_user_time)
+    prev: HashMap<u32, (u64, u64, u64, u64)>, // pid -> (creation_time, ku_time, page_faults, io_bytes)
     last_sample: Option<Instant>,
     logical_cpus: u32,
 }
@@ -112,28 +114,101 @@ impl CpuTracker {
         if self.logical_cpus == 0 {
             self.logical_cpus = system_stats().logical_cpus.max(1);
         }
-        let elapsed_100ns = self
+        let elapsed_secs = self
             .last_sample
-            .map(|t| now.duration_since(t).as_secs_f64() * 10_000_000.0)
+            .map(|t| now.duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
-        let denom = elapsed_100ns * self.logical_cpus as f64;
+        let denom = elapsed_secs * 10_000_000.0 * self.logical_cpus as f64;
 
         let mut next = HashMap::with_capacity(procs.len());
         for p in procs.iter_mut() {
             if p.creation_time_100ns != 0 {
-                if denom > 0.0
-                    && let Some(&(prev_ct, prev_ku)) = self.prev.get(&p.pid)
+                if elapsed_secs > 0.0
+                    && let Some(&(prev_ct, prev_ku, prev_pf, prev_io)) = self.prev.get(&p.pid)
                     && prev_ct == p.creation_time_100ns
-                    && p.kernel_user_time_100ns >= prev_ku
                 {
-                    let delta = (p.kernel_user_time_100ns - prev_ku) as f64;
-                    let pct = ((delta / denom) * 100.0).clamp(0.0, 100.0);
-                    p.cpu_pct = (pct * 10.0).round() / 10.0;
+                    if p.kernel_user_time_100ns >= prev_ku && denom > 0.0 {
+                        let delta = (p.kernel_user_time_100ns - prev_ku) as f64;
+                        let pct = ((delta / denom) * 100.0).clamp(0.0, 100.0);
+                        p.cpu_pct = (pct * 10.0).round() / 10.0;
+                    }
+                    if p.page_faults >= prev_pf {
+                        let rate = (p.page_faults - prev_pf) as f64 / elapsed_secs;
+                        p.page_faults_per_s = rate.round();
+                    }
+                    if p.io_bytes >= prev_io {
+                        let mb_s = (p.io_bytes - prev_io) as f64 / (1024.0 * 1024.0) / elapsed_secs;
+                        p.io_mb_s = (mb_s * 100.0).round() / 100.0;
+                    }
                 }
-                next.insert(p.pid, (p.creation_time_100ns, p.kernel_user_time_100ns));
+                next.insert(
+                    p.pid,
+                    (p.creation_time_100ns, p.kernel_user_time_100ns, p.page_faults, p.io_bytes),
+                );
             }
         }
         self.prev = next;
+        self.last_sample = Some(now);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PerCoreTracker {
+    prev: Vec<CorePerfRaw>,
+    last_sample: Option<Instant>,
+    pub core_pcts: Vec<f32>,
+    pub dpc_pct: f32,
+    pub isr_pct: f32,
+    pub interrupts_per_s: f64,
+}
+
+impl PerCoreTracker {
+    pub fn update(&mut self) {
+        let now = Instant::now();
+        let cur = query_per_core_perf();
+        if cur.is_empty() {
+            return;
+        }
+        let elapsed = self
+            .last_sample
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        if elapsed > 0.0 && self.prev.len() == cur.len() {
+            let mut pcts = Vec::with_capacity(cur.len());
+            let mut sum_dpc = 0i64;
+            let mut sum_isr = 0i64;
+            let mut sum_total = 0i64;
+            let mut sum_int = 0u64;
+            for (p, c) in self.prev.iter().zip(cur.iter()) {
+                let d_idle = c.idle_time.saturating_sub(p.idle_time).max(0);
+                let d_kern = c.kernel_time.saturating_sub(p.kernel_time).max(0);
+                let d_user = c.user_time.saturating_sub(p.user_time).max(0);
+                let d_dpc = c.dpc_time.saturating_sub(p.dpc_time).max(0);
+                let d_isr = c.interrupt_time.saturating_sub(p.interrupt_time).max(0);
+                // KernelTime includes IdleTime on Windows.
+                let total = d_kern.saturating_add(d_user);
+                let busy = total.saturating_sub(d_idle).max(0);
+                let pct = if total > 0 {
+                    ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
+                pcts.push(pct);
+                sum_dpc = sum_dpc.saturating_add(d_dpc);
+                sum_isr = sum_isr.saturating_add(d_isr);
+                sum_total = sum_total.saturating_add(total);
+                sum_int = sum_int.saturating_add(c.interrupt_count.wrapping_sub(p.interrupt_count) as u64);
+            }
+            self.core_pcts = pcts;
+            if sum_total > 0 {
+                self.dpc_pct = ((sum_dpc as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                self.isr_pct = ((sum_isr as f64 / sum_total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            }
+            self.interrupts_per_s = (sum_int as f64 / elapsed).round();
+        } else if self.core_pcts.len() != cur.len() {
+            self.core_pcts = vec![0.0; cur.len()];
+        }
+        self.prev = cur;
         self.last_sample = Some(now);
     }
 }
@@ -1013,9 +1088,13 @@ pub struct RuntimeEngine {
     pub power_trigger: PowerTriggerState,
     pub telemetry: TelemetryLogger,
     pub topology: CpuTopology,
+    pub core_perf: PerCoreTracker,
+    gpu_cache: std::sync::Arc<std::sync::Mutex<HashMap<u32, GpuProcStats>>>,
+    gpu_wake: std::sync::mpsc::SyncSender<()>,
     pub last_session_state: SessionState,
     balanced_pids: HashSet<(u32, u64)>,
     last_keep_awake: bool,
+    last_standby_purge: Option<Instant>,
     events_dirty_count: usize,
 }
 
@@ -1025,6 +1104,23 @@ impl Default for RuntimeEngine {
         for ev in load_events().into_iter().rev() {
             pb.push_event(ev);
         }
+        let gpu_cache = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (gpu_wake, gpu_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let cache_bg = gpu_cache.clone();
+        std::thread::spawn(move || {
+            let mut mon = GpuMonitor::new();
+            // Do initial background sample without blocking UI startup.
+            let initial = mon.sample();
+            if let Ok(mut guard) = cache_bg.lock() {
+                *guard = initial;
+            }
+            while gpu_rx.recv().is_ok() {
+                let sample = mon.sample();
+                if let Ok(mut guard) = cache_bg.lock() {
+                    *guard = sample;
+                }
+            }
+        });
         Self {
             cpu: CpuTracker::default(),
             cache: PidCache::default(),
@@ -1036,18 +1132,38 @@ impl Default for RuntimeEngine {
             power_trigger: PowerTriggerState::default(),
             telemetry: TelemetryLogger::default(),
             topology: CpuTopology::detect(),
+            core_perf: PerCoreTracker::default(),
+            gpu_cache,
+            gpu_wake,
             last_session_state: SessionState::Active,
             balanced_pids: HashSet::new(),
             last_keep_awake: false,
+            last_standby_purge: None,
             events_dirty_count: 0,
         }
     }
 }
 
 impl RuntimeEngine {
+    fn enrich_gpu(&mut self, procs: &mut [ProcessEntry]) {
+        // Trigger a non-blocking PDH sample on the background thread (coalesced to 1 in flight).
+        let _ = self.gpu_wake.try_send(());
+        if let Ok(gmap) = self.gpu_cache.try_lock() {
+            for p in procs.iter_mut() {
+                if let Some(g) = gmap.get(&p.pid) {
+                    p.gpu_pct = g.gpu_pct;
+                    p.gpu_vram_mb = g.dedicated_mb;
+                    p.gpu_shared_mb = g.shared_mb;
+                }
+            }
+        }
+    }
+
     pub fn snapshot_with_cpu(&mut self) -> Vec<ProcessEntry> {
         let mut procs = list_processes(true);
         self.cpu.update(&mut procs);
+        self.core_perf.update();
+        self.enrich_gpu(&mut procs);
         procs
     }
 
@@ -1068,6 +1184,8 @@ impl RuntimeEngine {
     pub fn tick(&mut self, cfg: &Config) -> (Vec<ProcessEntry>, usize, usize) {
         let mut procs = list_processes(true);
         self.cpu.update(&mut procs);
+        self.core_perf.update();
+        self.enrich_gpu(&mut procs);
         let fg = foreground_pid();
         let fg_name = fg.and_then(|pid| {
             procs
@@ -1111,6 +1229,31 @@ impl RuntimeEngine {
         );
         self.probalance.tick(cfg, &procs, fg, mode);
         self.smart_trim.tick(cfg, &procs, fg, &mut self.probalance);
+        // Optional ISLC-style auto standby purge (default OFF, requires Admin).
+        if cfg.smart_trim.auto_purge_standby && is_elevated() {
+            let cooldown_ok = self
+                .last_standby_purge
+                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                .unwrap_or(true);
+            if cooldown_ok {
+                if let Some(sb) = standby_memory_info()
+                    && (sb.free_mb + sb.zero_mb) < cfg.smart_trim.standby_purge_min_avail_mb as f64
+                    && sb.standby_mb >= cfg.smart_trim.standby_purge_min_standby_mb as f64
+                {
+                    if let Ok(freed) = run_memory_clean(MemoryCleanAction::StandbyList) {
+                        self.last_standby_purge = Some(Instant::now());
+                        self.probalance.push_event(ProBalanceEvent {
+                            timestamp: Utc::now(),
+                            kind: "trim".into(),
+                            pid: 0,
+                            process_name: "standby_list".into(),
+                            cpu_pct: 0.0,
+                            detail: format!("Auto-purged standby list (+{freed:.1} MB avail)"),
+                        });
+                    }
+                }
+            }
+        }
         self.power_trigger
             .tick(cfg, &procs, self.game_mode.active, &mut self.probalance);
         self.idle_saver
@@ -1150,10 +1293,22 @@ impl RuntimeEngine {
         (procs, report.applied_count, report.error_count)
     }
 
-    pub fn shutdown(&mut self, reset_changes: bool) {
-        if reset_changes {
+    pub fn shutdown(&mut self, cfg: &mut Config) {
+        if cfg.settings.reset_changes_on_exit {
             self.probalance.restore_all();
             self.game_mode.restore_isolation();
+            if cfg.settings.anti_stutter_owned_guid.is_some() {
+                if crate::power::restore_anti_stutter_plan(
+                    cfg.settings.anti_stutter_owned_guid.as_deref(),
+                    cfg.settings.anti_stutter_prev_guid.as_deref(),
+                    false,
+                )
+                .is_ok()
+                {
+                    cfg.settings.anti_stutter_prev_guid = None;
+                    let _ = crate::config::save_config(cfg);
+                }
+            }
         }
         if self.last_keep_awake {
             set_keep_awake(false, false);
@@ -1182,15 +1337,25 @@ mod tests {
             window_title: None,
             exe_path: None,
             threads: 4,
+            handles: 50,
             working_set_mb: 10.0,
             private_mb: 10.0,
             creation_time_100ns: 12345,
             kernel_user_time_100ns: 10_000_000,
+            page_faults: 200,
+            io_bytes: 1024 * 1024,
             cpu_pct: 0.0,
+            page_faults_per_s: 0.0,
+            io_mb_s: 0.0,
+            gpu_pct: 0.0,
+            gpu_vram_mb: 0.0,
+            gpu_shared_mb: 0.0,
         }];
-        tracker.prev.insert(100, (12345, 0));
+        tracker.prev.insert(100, (12345, 0, 100, 0));
         tracker.update(&mut procs);
         assert!(procs[0].cpu_pct > 20.0 && procs[0].cpu_pct <= 26.0);
+        assert!(procs[0].page_faults_per_s > 80.0);
+        assert!(procs[0].io_mb_s > 0.8);
     }
 
     #[test]

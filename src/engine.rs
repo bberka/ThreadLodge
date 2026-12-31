@@ -127,7 +127,10 @@ fn find_matching_rule<'a>(
 }
 
 pub fn apply_pass(cfg: &Config, dry_run: bool, cache: Option<&mut PidCache>) -> ApplyReport {
-    let need_meta = cfg.rules.iter().any(|r| r.enabled && r.executable_path.is_some())
+    let need_meta = cfg
+        .rules
+        .iter()
+        .any(|r| r.enabled && (r.executable_path.is_some() || r.gpu_preference.is_some()))
         || cache.is_some();
     let procs = list_processes(need_meta);
     apply_pass_with_procs(cfg, &procs, dry_run, cache)
