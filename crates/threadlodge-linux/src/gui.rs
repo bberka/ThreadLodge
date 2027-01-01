@@ -1659,6 +1659,26 @@ impl ThreadLodgeLinuxApp {
             ui.add_space(10.0);
 
             fluent_card(ui, |ui| {
+                let pst = autostart::path_status();
+                ui.label(RichText::new("PATH Registration").strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new(pst.detail).color(TEXT_SECONDARY));
+                ui.horizontal(|ui| {
+                    if !pst.registered && ui.button("Add to PATH (~/.local/bin)").clicked() {
+                        match autostart::register_path() {
+                            Ok(s) => self.status_line = s.detail,
+                            Err(e) => self.status_line = e.to_string(),
+                        }
+                    } else if pst.registered && ui.button("Remove symlink").clicked() {
+                        match autostart::unregister_path() {
+                            Ok(s) => self.status_line = s.detail,
+                            Err(e) => self.status_line = e.to_string(),
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            fluent_card(ui, |ui| {
                 ui.label(RichText::new(format!("Updates (v{})", env!("CARGO_PKG_VERSION"))).strong().color(TEXT_PRIMARY));
                 let mut chk_start = self.cfg.settings.check_updates_on_startup;
                 let mut inc_pre = self.cfg.settings.include_prerelease_updates;

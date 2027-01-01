@@ -77,6 +77,11 @@ enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
+    /// Link or unlink `threadlodge` in ~/.local/bin (PATH).
+    Path {
+        #[command(subcommand)]
+        action: PathAction,
+    },
     /// Check GitHub Releases for updates, verify SHA-256, and optionally install & restart.
     Update {
         #[arg(long)]
@@ -133,6 +138,13 @@ enum AutostartAction {
         #[arg(long)]
         exe: Option<String>,
     },
+    Remove,
+}
+
+#[derive(Subcommand)]
+enum PathAction {
+    Status,
+    Add,
     Remove,
 }
 
@@ -389,6 +401,18 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 println!("{} ({})", st.detail, st.unit_path);
+            }
+        }
+        Commands::Path { action } => {
+            let st = match action {
+                PathAction::Status => autostart::path_status(),
+                PathAction::Add => autostart::register_path()?,
+                PathAction::Remove => autostart::unregister_path()?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("{}", st.detail);
             }
         }
         Commands::Ipc { action } => {

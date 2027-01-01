@@ -203,8 +203,13 @@ enum Commands {
         #[arg(long)]
         admin: bool,
     },
-    /// Unregister ThreadLodge from Windows (Add/Remove Programs, App Paths, Autostart).
+    /// Unregister ThreadLodge from Windows (Add/Remove Programs, App Paths, Autostart, PATH).
     Uninstall,
+    /// Add, remove, or inspect ThreadLodge's directory in the user's Windows PATH.
+    Path {
+        #[command(subcommand)]
+        action: PathAction,
+    },
     /// Show read-only hardware topology, timer resolution, memory pressure, and standby diagnostics.
     Diag,
     /// Apply a one-click optimization preset (responsive-desktop / linux-smooth, gaming, battery, dev).
@@ -418,6 +423,25 @@ enum AutostartAction {
     },
     /// Remove Administrator Task Scheduler autostart entry.
     AdminDisable,
+}
+
+#[derive(Subcommand)]
+enum PathAction {
+    /// Show whether ThreadLodge's directory is on user PATH.
+    Status {
+        #[arg(long)]
+        dir: Option<String>,
+    },
+    /// Add ThreadLodge's directory to user PATH (HKCU\Environment\Path, no Admin needed).
+    Add {
+        #[arg(long)]
+        dir: Option<String>,
+    },
+    /// Remove ThreadLodge's directory from user PATH.
+    Remove {
+        #[arg(long)]
+        dir: Option<String>,
+    },
 }
 
 fn parse_mask(s: &str) -> Result<u64> {
@@ -1328,6 +1352,19 @@ fn main() -> Result<()> {
                     println!("        Remove it as Admin with: schtasks /Delete /TN \"ThreadLodge\" /F");
                 }
                 println!("  Exe remains at: {} (delete manually if desired)", st.exe_path);
+            }
+        }
+        Commands::Path { action } => {
+            let st = match action {
+                PathAction::Status { dir } => autostart::path_status(dir.as_deref()),
+                PathAction::Add { dir } => autostart::register_path(dir.as_deref())?,
+                PathAction::Remove { dir } => autostart::unregister_path(dir.as_deref())?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("{}", st.detail);
+                println!("  Key: {}", st.registry_key);
             }
         }
         Commands::Diag => {

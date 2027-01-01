@@ -383,6 +383,8 @@ struct ThreadLodgeApp {
     autostart_on: bool,
     admin_autostart_on: bool,
     registered: bool,
+    path_registered: bool,
+    path_dir: String,
     quitting: bool,
     start_minimized_pending: bool,
     last_always_on_top: bool,
@@ -2145,6 +2147,9 @@ impl ThreadLodgeApp {
         let autostart_on = autostart::status().enabled;
         let admin_autostart_on = autostart::admin_status().enabled;
         let registered = autostart::is_registered();
+        let p_st = autostart::path_status(None);
+        let path_registered = p_st.registered;
+        let path_dir = p_st.dir;
         let tray = if ui_child {
             None
         } else {
@@ -2307,6 +2312,8 @@ impl ThreadLodgeApp {
             autostart_on,
             admin_autostart_on,
             registered,
+            path_registered,
+            path_dir,
             quitting: false,
             start_minimized_pending: start_minimized,
             last_always_on_top: !init_top,
@@ -4009,6 +4016,9 @@ impl eframe::App for ThreadLodgeApp {
                             self.registered = false;
                             self.autostart_on = false;
                             self.admin_autostart_on = false;
+                            let p = autostart::path_status(None);
+                            self.path_registered = p.registered;
+                            self.path_dir = p.dir;
                             self.status_line = "Unregistered from Windows".into();
                         }
                         Err(e) => self.status_line = format!("Uninstall error: {e}"),
@@ -7609,6 +7619,38 @@ impl ThreadLodgeApp {
                         }
                         if self.registered && danger_btn(ui, "Unregister") {
                             self.confirm_action = Some(ConfirmAction::UnregisterApp);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        status_dot(ui, if self.path_registered { STATUS_GREEN } else { TEXT_MUTED });
+                        let label = if self.path_dir.is_empty() {
+                            if self.path_registered { "In user PATH" } else { "Not in user PATH" }.to_string()
+                        } else if self.path_registered {
+                            format!("In user PATH ({})", self.path_dir)
+                        } else {
+                            format!("Not in user PATH ({})", self.path_dir)
+                        };
+                        ui.label(label);
+                        ui.add_space(8.0);
+                        if !self.path_registered && secondary_btn(ui, "Add to PATH") {
+                            match autostart::register_path(None) {
+                                Ok(s) => {
+                                    self.path_registered = s.registered;
+                                    self.path_dir = s.dir;
+                                    self.status_line = s.detail;
+                                }
+                                Err(e) => self.status_line = format!("PATH error: {e}"),
+                            }
+                        } else if self.path_registered && secondary_btn(ui, "Remove from PATH") {
+                            match autostart::unregister_path(None) {
+                                Ok(s) => {
+                                    self.path_registered = s.registered;
+                                    self.path_dir = s.dir;
+                                    self.status_line = s.detail;
+                                }
+                                Err(e) => self.status_line = format!("PATH error: {e}"),
+                            }
                         }
                     });
                     ui.add_space(10.0);

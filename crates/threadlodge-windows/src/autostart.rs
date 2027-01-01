@@ -19,6 +19,83 @@ pub struct InstallStatus {
     pub autostart_enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PathStatus {
+    pub registered: bool,
+    pub dir: String,
+    pub registry_key: String,
+    pub detail: String,
+}
+
+/// Trims whitespace and redundant trailing backslashes (preserving drive roots like `C:\`).
+pub fn normalize_win_path_entry(entry: &str) -> String {
+    let trimmed = entry.trim().trim_matches('"');
+    if trimmed.len() == 3
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')
+    {
+        return trimmed.to_string();
+    }
+    trimmed.trim_end_matches(['\\', '/']).to_string()
+}
+
+/// Checks if `dir` is already present in a semicolon-delimited Windows `PATH` string.
+pub fn win_path_contains(path_value: &str, dir: &str) -> bool {
+    let target = normalize_win_path_entry(dir);
+    if target.is_empty() {
+        return false;
+    }
+    path_value
+        .split(';')
+        .map(normalize_win_path_entry)
+        .any(|e| !e.is_empty() && e.eq_ignore_ascii_case(&target))
+}
+
+/// Appends `dir` to a semicolon-delimited Windows `PATH` string if not already present.
+/// Returns `(updated_path, changed)`.
+pub fn win_path_add(path_value: &str, dir: &str) -> (String, bool) {
+    let target = normalize_win_path_entry(dir);
+    if target.is_empty() {
+        return (path_value.to_string(), false);
+    }
+    if win_path_contains(path_value, &target) {
+        return (path_value.to_string(), false);
+    }
+    let trimmed = path_value.trim_end_matches([';', ' ']);
+    if trimmed.is_empty() {
+        (target, true)
+    } else {
+        (format!("{trimmed};{target}"), true)
+    }
+}
+
+/// Removes matching entries for `dir` from a semicolon-delimited Windows `PATH` string,
+/// preserving all other entries and their exact casing / `%VAR%` references.
+/// Returns `(updated_path, changed)`.
+pub fn win_path_remove(path_value: &str, dir: &str) -> (String, bool) {
+    let target = normalize_win_path_entry(dir);
+    if target.is_empty() {
+        return (path_value.to_string(), false);
+    }
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for raw in path_value.split(';') {
+        let norm = normalize_win_path_entry(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        if norm.eq_ignore_ascii_case(&target) {
+            removed = true;
+        } else {
+            kept.push(raw.trim());
+        }
+    }
+    if !removed {
+        return (path_value.to_string(), false);
+    }
+    (kept.join(";"), true)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -253,13 +330,205 @@ mod imp {
         })
     }
 
+    const ENV_SUBKEY: &str = "Environment";
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: *const u16,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+
+    fn broadcast_env_change() {
+        const HWND_BROADCAST: isize = 0xFFFF;
+        const WM_SETTINGCHANGE: u32 = 0x001A;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+        let param = to_wide("Environment");
+        let mut res: usize = 0;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                param.as_ptr(),
+                SMTO_ABORTIFHUNG,
+                5000,
+                &mut res,
+            );
+        }
+    }
+
+    fn resolve_target_dir(dir_override: Option<&str>) -> Result<String> {
+        if let Some(d) = dir_override {
+            let norm = normalize_win_path_entry(d);
+            if norm.is_empty() {
+                bail!("PATH directory cannot be empty");
+            }
+            return Ok(norm);
+        }
+        let exe = std::env::current_exe()?;
+        let parent = exe
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Could not resolve executable directory"))?;
+        Ok(normalize_win_path_entry(&parent.to_string_lossy()))
+    }
+
+    fn read_user_path() -> Result<(String, u32)> {
+        let sub = to_wide(ENV_SUBKEY);
+        let name = to_wide("Path");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != 0 {
+            return Ok((String::new(), REG_EXPAND_SZ));
+        }
+        let mut bytes: u32 = 0;
+        let mut kind: u32 = REG_EXPAND_SZ;
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if q1 != 0 || bytes == 0 {
+            unsafe { RegCloseKey(hkey) };
+            return Ok((String::new(), REG_EXPAND_SZ));
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2 + 1];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual_bytes,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if q2 != 0 {
+            return Ok((String::new(), REG_EXPAND_SZ));
+        }
+        let out_kind = if kind == REG_SZ || kind == REG_EXPAND_SZ {
+            kind
+        } else {
+            REG_EXPAND_SZ
+        };
+        let len = (actual_bytes as usize / 2).min(buf.len());
+        let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+        Ok((String::from_utf16_lossy(&buf[..end]), out_kind))
+    }
+
+    fn write_user_path(value: &str, kind: u32) -> Result<()> {
+        let hkey = create_key(ENV_SUBKEY)?;
+        let n = to_wide("Path");
+        let v = to_wide(value);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                n.as_ptr(),
+                0,
+                kind,
+                v.as_ptr() as *const u8,
+                (v.len() * 2) as u32,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc != 0 {
+            bail!("RegSetValueExW(Path) failed with code {rc}");
+        }
+        broadcast_env_change();
+        Ok(())
+    }
+
+    pub fn path_status(dir_override: Option<&str>) -> PathStatus {
+        let dir = match resolve_target_dir(dir_override) {
+            Ok(d) => d,
+            Err(e) => {
+                return PathStatus {
+                    registered: false,
+                    dir: String::new(),
+                    registry_key: format!("HKCU\\{ENV_SUBKEY}\\Path"),
+                    detail: format!("Failed to resolve directory: {e}"),
+                };
+            }
+        };
+        let (val, _) = read_user_path().unwrap_or_else(|_| (String::new(), REG_EXPAND_SZ));
+        let registered = win_path_contains(&val, &dir);
+        PathStatus {
+            registered,
+            dir: dir.clone(),
+            registry_key: format!("HKCU\\{ENV_SUBKEY}\\Path"),
+            detail: if registered {
+                format!("Registered in user PATH ({dir})")
+            } else {
+                format!("Not in user PATH ({dir})")
+            },
+        }
+    }
+
+    pub fn register_path(dir_override: Option<&str>) -> Result<PathStatus> {
+        let dir = resolve_target_dir(dir_override)?;
+        let (val, kind) = read_user_path()?;
+        let (updated, changed) = win_path_add(&val, &dir);
+        if changed {
+            write_user_path(&updated, kind)?;
+        }
+        let st = path_status(Some(&dir));
+        if !st.registered {
+            bail!("User PATH entry did not persist for {dir}");
+        }
+        Ok(PathStatus {
+            detail: if changed {
+                format!("Added to user PATH ({dir}). Open a new terminal to use `threadlodge`.")
+            } else {
+                format!("Already in user PATH ({dir})")
+            },
+            ..st
+        })
+    }
+
+    pub fn unregister_path(dir_override: Option<&str>) -> Result<PathStatus> {
+        let dir = resolve_target_dir(dir_override)?;
+        let (val, kind) = read_user_path()?;
+        let (updated, changed) = win_path_remove(&val, &dir);
+        if changed {
+            write_user_path(&updated, kind)?;
+        }
+        let st = path_status(Some(&dir));
+        if st.registered {
+            bail!("User PATH entry is still present after removal for {dir}");
+        }
+        Ok(PathStatus {
+            detail: if changed {
+                format!("Removed from user PATH ({dir})")
+            } else {
+                format!("Was not in user PATH ({dir})")
+            },
+            ..st
+        })
+    }
+
     pub fn uninstall_app() -> Result<InstallStatus> {
         let _ = remove();
+        let default_dir = default_install_dir();
+        let _ = unregister_path(Some(&default_dir.to_string_lossy()));
         unsafe {
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, to_wide(UNINSTALL_KEY).as_ptr());
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, to_wide(APP_PATHS_KEY).as_ptr());
         }
-        let target_exe = default_install_dir().join("threadlodge.exe");
+        let target_exe = default_dir.join("threadlodge.exe");
         Ok(InstallStatus {
             installed: false,
             exe_path: target_exe.to_string_lossy().into_owned(),
@@ -439,9 +708,59 @@ mod imp {
     pub fn remove_admin() -> Result<AutostartStatus> {
         Ok(admin_status())
     }
+    pub fn path_status(_: Option<&str>) -> PathStatus {
+        PathStatus {
+            registered: false,
+            dir: String::new(),
+            registry_key: "unsupported".into(),
+            detail: "PATH registration is only implemented on Windows".into(),
+        }
+    }
+    pub fn register_path(_: Option<&str>) -> Result<PathStatus> {
+        bail!("PATH registration is only implemented on Windows")
+    }
+    pub fn unregister_path(_: Option<&str>) -> Result<PathStatus> {
+        Ok(path_status(None))
+    }
 }
 
 pub use imp::{
     admin_autostart_ps_command, admin_status, elevate_once_ps_command, install, install_admin,
-    install_app, is_registered, remove, remove_admin, status, uninstall_app,
+    install_app, is_registered, path_status, register_path, remove, remove_admin, status,
+    uninstall_app, unregister_path,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_path_helpers_are_case_insensitive_and_preserve_vars() {
+        let base = r"%USERPROFILE%\bin;C:\Tools\;D:\Apps";
+        assert!(win_path_contains(base, r"c:\tools"));
+        assert!(!win_path_contains(base, r"C:\Users\berg\AppData\Local\Programs\ThreadLodge"));
+
+        let (added, changed) = win_path_add(base, r"C:\Users\berg\AppData\Local\Programs\ThreadLodge\");
+        assert!(changed);
+        assert_eq!(
+            added,
+            r"%USERPROFILE%\bin;C:\Tools\;D:\Apps;C:\Users\berg\AppData\Local\Programs\ThreadLodge"
+        );
+
+        let (dup, dup_changed) = win_path_add(&added, r"c:\users\berg\appdata\local\programs\threadlodge");
+        assert!(!dup_changed);
+        assert_eq!(dup, added);
+
+        let (removed, rm_changed) = win_path_remove(&added, r"C:\TOOLS");
+        assert!(rm_changed);
+        assert_eq!(
+            removed,
+            r"%USERPROFILE%\bin;D:\Apps;C:\Users\berg\AppData\Local\Programs\ThreadLodge"
+        );
+
+        let (empty_add, ea_changed) = win_path_add("", r"C:\Bin");
+        assert!(ea_changed);
+        assert_eq!(empty_add, r"C:\Bin");
+        assert_eq!(normalize_win_path_entry(r"C:\"), r"C:\");
+    }
+}
