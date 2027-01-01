@@ -153,8 +153,10 @@ pub fn apply_pass_with_procs(
                     }
                 }
             }
+            let mut applied_cpus: Option<Vec<u32>> = None;
             if let Some(ref cpus) = rule.cpu_sets {
                 if !cpus.is_empty() {
+                    applied_cpus = Some(cpus.clone());
                     if dry_run {
                         applied.push(format!("cpus={cpus:?}"));
                     } else {
@@ -166,6 +168,7 @@ pub fn apply_pass_with_procs(
                 }
             } else if let Some(preset) = rule.cpu_preset {
                 let cpus = topo.resolve_preset(preset);
+                applied_cpus = Some(cpus.clone());
                 if dry_run {
                     applied.push(format!("preset={preset:?}"));
                 } else {
@@ -175,6 +178,7 @@ pub fn apply_pass_with_procs(
                     }
                 }
             } else if let Some(mask) = rule.affinity_mask {
+                applied_cpus = Some(crate::ops::mask_to_cpus(mask));
                 if dry_run {
                     applied.push(format!("affinity=0x{mask:x}"));
                 } else {
@@ -183,6 +187,24 @@ pub fn apply_pass_with_procs(
                         Err(e) => errors.push(e.to_string()),
                     }
                 }
+            }
+            if cfg.settings.cgroups_v2_enabled && !dry_run {
+                if let Ok(cg_applied) = crate::cgroups::apply_rule_cgroup(
+                    p.pid,
+                    &rule.process_name,
+                    rule.priority,
+                    rule.io_priority,
+                    rule.cpu_cap_pct.map(|v| v as f64),
+                    applied_cpus.as_deref(),
+                    topo.logical_cpus,
+                ) {
+                    applied.extend(cg_applied);
+                }
+            } else if cfg.settings.cgroups_v2_enabled && dry_run
+                && let Some(cap) = rule.cpu_cap_pct
+                && crate::cgroups::format_cpu_max(cap as f64, topo.logical_cpus).is_some()
+            {
+                applied.push(format!("cg:cpu.max={cap}%"));
             }
         }
 

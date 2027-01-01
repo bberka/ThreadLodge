@@ -111,7 +111,7 @@ impl PlatformCapabilities {
             power_profiles: true,
             autostart: true,
             ipc: true,
-            tray_icon: false,
+            tray_icon: true,
             global_hotkeys: false,
             ifeo: false,
             etw: false,

@@ -1033,6 +1033,8 @@ pub struct DaemonSettings {
     pub check_updates_on_startup: bool,
     #[serde(default)]
     pub include_prerelease_updates: bool,
+    #[serde(default)]
+    pub cgroups_v2_enabled: bool,
     #[serde(default = "default_true")]
     pub etw_monitor_enabled: bool,
     #[serde(default = "default_true")]
@@ -1435,6 +1437,7 @@ impl Default for DaemonSettings {
             minimize_on_use: false,
             check_updates_on_startup: false,
             include_prerelease_updates: false,
+            cgroups_v2_enabled: false,
             etw_monitor_enabled: true,
             thrash_alerts_enabled: true,
             thrash_pages_per_sec: default_thrash_pages(),

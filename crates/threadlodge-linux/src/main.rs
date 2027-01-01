@@ -3,6 +3,7 @@
 //! with `threadlodge-windows`.
 
 mod autostart;
+mod cgroups;
 mod engine;
 mod gui;
 mod ipc;
@@ -14,6 +15,7 @@ mod runtime;
 mod sensors;
 mod services;
 mod topology;
+mod tray;
 mod updater;
 
 use anyhow::{Result, bail};
@@ -90,6 +92,13 @@ enum Commands {
     },
     Trigger {
         action: String,
+    },
+    /// Inspect or control ASUS ROG laptop settings via `asusctl` (optional).
+    Asus {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        charge_limit: Option<u8>,
     },
     Status,
 }
@@ -401,11 +410,43 @@ fn main() -> Result<()> {
             let resp = send_request(&IpcRequest::Action { action: act })?;
             println!("{}", resp.message);
         }
+        Commands::Asus {
+            profile,
+            charge_limit,
+        } => {
+            if let Some(ref p) = profile {
+                power::set_asus_profile(p)?;
+            }
+            if let Some(pct) = charge_limit {
+                power::set_asus_charge_limit(pct)?;
+            }
+            let st = power::detect_asus_status();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else if st.asusctl_available {
+                println!(
+                    "asusctl: profile={} | charge_limit={}",
+                    st.active_profile.as_deref().unwrap_or("unknown"),
+                    st.charge_limit_pct
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "unknown".into())
+                );
+            } else {
+                println!(
+                    "asusctl not found (charge_limit={})",
+                    st.charge_limit_pct
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "n/a".into())
+                );
+            }
+        }
         Commands::Status => {
             let cfg = load_config()?;
             let mem = memory_status();
             let procs = list_processes(false);
             let caps = PlatformCapabilities::linux();
+            let cg = cgroups::detect_status();
+            let asus = power::detect_asus_status();
             let payload = json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "config_path": config_path(),
@@ -414,6 +455,8 @@ fn main() -> Result<()> {
                 "procs": procs.len(),
                 "mem_load_pct": mem.load_pct,
                 "capabilities": caps,
+                "cgroups_v2": cg,
+                "asusctl": asus,
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);
         }

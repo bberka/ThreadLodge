@@ -198,6 +198,7 @@ mod imp {
 
         let menu = Menu::new();
         let item_open = MenuItem::new("Open ThreadLodge", true, None);
+        let item_update = MenuItem::new("Check for Updates", true, None);
         let item_guard = CheckMenuItem::new("Auto-Apply (Guard)", true, guard_enabled, None);
         let item_pb = CheckMenuItem::new("ProBalance", true, cfg.probalance.enabled, None);
         let item_game = CheckMenuItem::new("Game Mode", true, cfg.game_mode.manual_active, None);
@@ -206,6 +207,7 @@ mod imp {
         let item_trim = MenuItem::new("Trim Background RAM", true, None);
         let item_quit = MenuItem::new("Quit ThreadLodge", true, None);
         let _ = menu.append(&item_open);
+        let _ = menu.append(&item_update);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_guard);
         let _ = menu.append(&item_pb);
@@ -229,6 +231,7 @@ mod imp {
         let tray: Option<TrayIcon> = builder.build().ok();
 
         let id_open = item_open.id().0.clone();
+        let id_update = item_update.id().0.clone();
         let id_guard = item_guard.id().0.clone();
         let id_pb = item_pb.id().0.clone();
         let id_game = item_game.id().0.clone();
@@ -293,6 +296,25 @@ mod imp {
         };
         let mut hotkeys_dirty = false;
 
+        // Background GitHub Releases update checker (never blocks Win32 message loop).
+        let (upd_req_tx, upd_req_rx) = mpsc::channel::<bool>();
+        let (upd_res_tx, upd_res_rx) = mpsc::channel::<Result<crate::updater::UpdateInfo, String>>();
+        let _upd_thread = std::thread::spawn(move || {
+            while let Ok(include_pre) = upd_req_rx.recv() {
+                let res = crate::updater::check_latest_release(include_pre)
+                    .map_err(|e| e.to_string());
+                if upd_res_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+        let upd_start_delay = Duration::from_secs(20);
+        let upd_recheck_interval = Duration::from_secs(6 * 60 * 60);
+        let host_started = Instant::now();
+        let mut last_auto_upd_check: Option<Instant> = None;
+        let mut upd_in_flight = false;
+        let mut available_update_ver: Option<String> = None;
+
         let sync_checks = |g: bool, pb: bool, gm: bool, aw: bool| {
             item_guard.set_checked(g);
             item_pb.set_checked(pb);
@@ -347,9 +369,50 @@ mod imp {
             if open_flag.swap(false, Ordering::SeqCst) {
                 spawn_ui_child(&mut ui_child);
             }
+            // Drain background update check results.
+            while let Ok(res) = upd_res_rx.try_recv() {
+                upd_in_flight = false;
+                match res {
+                    Ok(info) if info.update_available => {
+                        let ver = info.latest_version.clone();
+                        item_update.set_text(format!("Update v{ver} Available (Open)"));
+                        available_update_ver = Some(ver);
+                        tray_sig = 0; // force tooltip refresh
+                    }
+                    Ok(_) => {
+                        available_update_ver = None;
+                        item_update.set_text("Check for Updates (Up to date)");
+                        tray_sig = 0;
+                    }
+                    Err(_) => {
+                        item_update.set_text("Check for Updates");
+                    }
+                }
+            }
+            // Schedule automatic background update checks if enabled in Settings.
+            if cfg.settings.check_updates_on_startup && !upd_in_flight {
+                let due = match last_auto_upd_check {
+                    None => host_started.elapsed() >= upd_start_delay,
+                    Some(prev) => prev.elapsed() >= upd_recheck_interval,
+                };
+                if due {
+                    last_auto_upd_check = Some(Instant::now());
+                    upd_in_flight = true;
+                    let _ = upd_req_tx.send(cfg.settings.include_prerelease_updates);
+                }
+            }
             while let Ok(id) = menu_rx.try_recv() {
                 if id == id_open {
                     spawn_ui_child(&mut ui_child);
+                } else if id == id_update {
+                    if available_update_ver.is_some() {
+                        spawn_ui_child(&mut ui_child);
+                    } else if !upd_in_flight {
+                        upd_in_flight = true;
+                        last_auto_upd_check = Some(Instant::now());
+                        item_update.set_text("Checking for Updates...");
+                        let _ = upd_req_tx.send(cfg.settings.include_prerelease_updates);
+                    }
                 } else if id == id_guard {
                     guard_enabled = !guard_enabled;
                     item_guard.set_checked(guard_enabled);
@@ -760,7 +823,7 @@ mod imp {
                                 let _ = ic.set_icon(Some(img));
                             }
                         }
-                        let tip = if cfg.settings.tray_icon.mode == TrayIconMode::Logo {
+                        let mut tip = if cfg.settings.tray_icon.mode == TrayIconMode::Logo {
                             rt.tray_tooltip()
                         } else {
                             let val_str = primary_opt
@@ -774,6 +837,9 @@ mod imp {
                                 if guard_enabled { "Guard ON" } else { "Guard OFF" }
                             )
                         };
+                        if let Some(ref ver) = available_update_ver {
+                            tip.push_str(&format!(" | Update v{ver}"));
+                        }
                         let _ = ic.set_tooltip(Some(tip));
                     }
                 }
