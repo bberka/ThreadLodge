@@ -2,7 +2,7 @@ use crate::autostart;
 use crate::config::{
     AppAction, BackupEntry, Config, CpuPreset, DaemonSettings, GameBoostMode, GpuPreference,
     GpuPriority, HotkeyBinding, ImportSource, IoPriority, MemoryPriority, PresetKind,
-    PriorityClass, Rule, StartPage, TrayBgStyle, TrayColorMode, TrayIconMode, TrayMetric,
+    PriorityClass, Rule, RuleOs, StartPage, TrayBgStyle, TrayColorMode, TrayIconMode, TrayMetric,
     UpdateSpeed, apply_preset, config_path, config_revision, default_process_lasso_path,
     default_threadpilot_rules_path, delete_backup, export_backup, import_rules,
     import_rules_from_str, list_backups, load_config, make_rule_id, normalize_proc_name,
@@ -50,35 +50,39 @@ use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
-// Windows 11 Fluent Dark Palette
-pub(crate) const BG_APP: Color32 = Color32::from_rgb(0x19, 0x19, 0x19);
-const BG_RAIL: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
-pub(crate) const BG_CARD: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
-pub(crate) const BG_INPUT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
-pub(crate) const BG_BTN: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
-pub(crate) const BG_HOVER: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
-pub(crate) const BG_POPUP: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A);
-pub(crate) const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x35, 0x35, 0x35);
-pub(crate) const BORDER_INPUT: Color32 = Color32::from_rgb(0x42, 0x42, 0x42);
-pub(crate) const ROW_DIVIDER: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2C);
-pub(crate) const ROW_ALT: Color32 = Color32::from_rgb(0x25, 0x25, 0x25);
-pub(crate) const ROW_HOVER: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
-pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
-pub(crate) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA6, 0xA6, 0xA6);
-pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(0x78, 0x78, 0x78);
-pub(crate) const ACCENT_BLUE: Color32 = Color32::from_rgb(0x60, 0xCD, 0xFF);
-pub(crate) const ACCENT_BTN: Color32 = Color32::from_rgb(0x00, 0x78, 0xD4);
-pub(crate) const ACCENT_BTN_HOVER: Color32 = Color32::from_rgb(0x18, 0x86, 0xDC);
-pub(crate) const STATUS_GREEN: Color32 = Color32::from_rgb(0x6C, 0xCB, 0x5F);
-pub(crate) const STATUS_AMBER: Color32 = Color32::from_rgb(0xFC, 0xE1, 0x00);
-pub(crate) const STATUS_RED: Color32 = Color32::from_rgb(0xFF, 0x7B, 0x72);
-const GRAPH_MEM: Color32 = Color32::from_rgb(0xB1, 0x80, 0xD7);
+// Windows 11 Fluent Dark Palette (sourced from threadlodge_core::theme)
+use threadlodge_core::theme;
+const fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+pub(crate) const BG_APP: Color32 = rgb(theme::BG_APP_RGB);
+const BG_RAIL: Color32 = rgb(theme::BG_RAIL_RGB);
+pub(crate) const BG_CARD: Color32 = rgb(theme::BG_CARD_RGB);
+pub(crate) const BG_INPUT: Color32 = rgb(theme::BG_INPUT_RGB);
+pub(crate) const BG_BTN: Color32 = rgb(theme::BG_BTN_RGB);
+pub(crate) const BG_HOVER: Color32 = rgb(theme::BG_HOVER_RGB);
+pub(crate) const BG_POPUP: Color32 = rgb(theme::BG_POPUP_RGB);
+pub(crate) const BORDER_SUBTLE: Color32 = rgb(theme::BORDER_SUBTLE_RGB);
+pub(crate) const BORDER_INPUT: Color32 = rgb(theme::BORDER_INPUT_RGB);
+pub(crate) const ROW_DIVIDER: Color32 = rgb(theme::ROW_DIVIDER_RGB);
+pub(crate) const ROW_ALT: Color32 = rgb(theme::ROW_ALT_RGB);
+pub(crate) const ROW_HOVER: Color32 = rgb(theme::ROW_HOVER_RGB);
+pub(crate) const TEXT_PRIMARY: Color32 = rgb(theme::TEXT_PRIMARY_RGB);
+pub(crate) const TEXT_SECONDARY: Color32 = rgb(theme::TEXT_SECONDARY_RGB);
+pub(crate) const TEXT_MUTED: Color32 = rgb(theme::TEXT_MUTED_RGB);
+pub(crate) const ACCENT_BLUE: Color32 = rgb(theme::ACCENT_BLUE_RGB);
+pub(crate) const ACCENT_BTN: Color32 = rgb(theme::ACCENT_BTN_RGB);
+pub(crate) const ACCENT_BTN_HOVER: Color32 = rgb(theme::ACCENT_BTN_HOVER_RGB);
+pub(crate) const STATUS_GREEN: Color32 = rgb(theme::STATUS_GREEN_RGB);
+pub(crate) const STATUS_AMBER: Color32 = rgb(theme::STATUS_AMBER_RGB);
+pub(crate) const STATUS_RED: Color32 = rgb(theme::STATUS_RED_RGB);
+const GRAPH_MEM: Color32 = rgb(theme::GRAPH_MEM_RGB);
 
 const HISTORY_LEN: usize = 60;
-pub(crate) const SCROLL_GUTTER: f32 = 16.0;
-pub(crate) const INPUT_H: f32 = 32.0;
+pub(crate) const SCROLL_GUTTER: f32 = theme::SCROLL_GUTTER;
+pub(crate) const INPUT_H: f32 = theme::INPUT_H;
 
 pub(crate) fn font_semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
@@ -283,6 +287,7 @@ impl RuleDraft {
                 self.name.trim().to_string()
             },
             process_name: norm,
+            os: existing.map(|r| r.os).unwrap_or(RuleOs::Any),
             executable_path: existing.and_then(|r| r.executable_path.clone()),
             enabled: self.enabled,
             priority: self.priority,
@@ -5203,6 +5208,7 @@ impl ThreadLodgeApp {
                         id: make_rule_id(&norm),
                         name: format!("{norm} rule"),
                         process_name: norm.clone(),
+                        os: RuleOs::Any,
                         executable_path: None,
                         enabled: true,
                         priority: Some(self.new_priority),

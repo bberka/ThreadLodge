@@ -1,0 +1,28 @@
+[package]
+name = "threadlodge-windows"
+version.workspace = true
+edition.workspace = true
+description = "Zero-WMI Windows adaptive process scheduler and rule manager with Fluent GUI, dynamic tray icon, SmartTrim, Game Mode, power plan automation, and JSON CLI."
+build = "build.rs"
+
+[[bin]]
+name = "threadlodge"
+path = "src/main.rs"
+
+[dependencies]
+threadlodge-core = { path = "../threadlodge-core" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+directories.workspace = true
+eframe.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

@@ -29,7 +29,7 @@ mod imp {
         TrayIconEvent,
     };
 
-    const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
     const WM_QUIT: u32 = 0x0012;
     const PM_REMOVE: u32 = 0x0001;
 

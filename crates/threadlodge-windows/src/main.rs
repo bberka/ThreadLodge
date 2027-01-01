@@ -15,6 +15,7 @@ mod inspector;
 mod interrupts;
 mod ipc;
 mod network;
+mod platform_impl;
 mod power;
 mod runtime;
 mod sensors;
@@ -33,10 +34,11 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use config::{
     AppAction, CpuPreset, GpuPreference, GpuPriority, ImportSource, IoPriority, MemoryPriority,
-    PresetKind, PriorityClass, Rule, TrayBgStyle, TrayColorMode, TrayIconMode, TrayMetric,
-    apply_preset, config_path, default_threadpilot_rules_path, export_backup, import_rules,
-    import_threadpilot_rules, list_backups, load_config, make_rule_id, normalize_proc_name,
-    parse_cpu_sets, restore_backup, update_config,
+    PresetKind, PriorityClass, Rule, RuleOs, TrayBgStyle, TrayColorMode, TrayIconMode, TrayMetric,
+    apply_preset, config_path, default_threadpilot_rules_path, export_backup,
+    export_portable_rules, import_portable_rules, import_rules, import_threadpilot_rules,
+    list_backups, load_config, make_rule_id, normalize_proc_name, parse_cpu_sets, restore_backup,
+    update_config,
 };
 use engine::{append_log_bounded, apply_pass};
 use power::{list_power_plans, set_active_plan};
@@ -352,6 +354,8 @@ enum RulesAction {
         #[arg(long)]
         disallowed: Option<bool>,
         #[arg(long)]
+        os: Option<String>,
+        #[arg(long)]
         description: Option<String>,
     },
     Enable {
@@ -374,6 +378,14 @@ enum BackupAction {
     List,
     Restore {
         backup: String,
+    },
+    /// Export rules sorted deterministically (no machine-local state) for GitHub sync.
+    ExportPortable {
+        path: PathBuf,
+    },
+    /// Merge a portable rules JSON file into the local config transactionally.
+    ImportPortable {
+        path: PathBuf,
     },
 }
 
@@ -606,8 +618,13 @@ fn main() -> Result<()> {
                 watchdog,
                 watchdog_args,
                 disallowed,
+                os,
                 description,
             } => {
+                let rule_os = match os {
+                    Some(s) => RuleOs::parse_loose(&s)?,
+                    None => RuleOs::Any,
+                };
                 let norm = normalize_proc_name(&process_name);
                 let exe_clean = executable_path
                     .map(|s| s.trim().to_string())
@@ -651,6 +668,7 @@ fn main() -> Result<()> {
                     id: make_rule_id(&norm),
                     name: name.unwrap_or_else(|| format!("{norm} rule")),
                     process_name: norm.clone(),
+                    os: rule_os,
                     executable_path: exe_clean,
                     enabled: true,
                     priority: prio,
@@ -851,6 +869,23 @@ fn main() -> Result<()> {
                     );
                 } else {
                     println!("Restored {} rules from '{backup}'.", cfg.rules.len());
+                }
+            }
+            BackupAction::ExportPortable { path } => {
+                let count = export_portable_rules(&path)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "path": path, "rules": count }))?);
+                } else {
+                    println!("Exported {count} portable rule(s) to {}", path.display());
+                }
+            }
+            BackupAction::ImportPortable { path } => {
+                let count = import_portable_rules(&path)?;
+                ipc::notify_reload_if_running();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "imported_rules": count }))?);
+                } else {
+                    println!("Merged {count} portable rule(s) from {}", path.display());
                 }
             }
         },

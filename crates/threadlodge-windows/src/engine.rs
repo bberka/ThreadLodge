@@ -113,7 +113,7 @@ fn find_matching_rule<'a>(
     // Direct match first (prefer exact executable_path match).
     let mut name_match: Option<&'a Rule> = None;
     for rule in &cfg.rules {
-        if !rule.enabled {
+        if !rule.enabled || !rule.applies_to_current_os() {
             continue;
         }
         if rule_matches_proc(rule, proc_entry, exe_lower.as_deref()) {
@@ -318,7 +318,7 @@ pub fn append_log_bounded(max_bytes: u64, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{PresetKind, PriorityClass, Rule, parse_cpu_sets};
+    use crate::config::{PresetKind, PriorityClass, Rule, RuleOs, parse_cpu_sets};
 
     fn sample_proc(pid: u32, ppid: u32, name: &str, ct: u64) -> ProcessEntry {
         ProcessEntry {
@@ -352,6 +352,7 @@ mod tests {
             id: "test".into(),
             name: "test".into(),
             process_name: "foo".into(),
+            os: RuleOs::Any,
             executable_path: None,
             enabled: true,
             priority: Some(PriorityClass::BelowNormal),
@@ -406,6 +407,7 @@ mod tests {
             id: "bad".into(),
             name: "bad".into(),
             process_name: "badparent".into(),
+            os: RuleOs::Any,
             executable_path: None,
             enabled: true,
             priority: None,

@@ -1,0 +1,22 @@
+[package]
+name = "threadlodge-linux"
+version.workspace = true
+edition.workspace = true
+description = "Linux adaptive process scheduler, rule manager, Unix-socket IPC daemon, and matching Fluent Dark GUI powered by threadlodge-core."
+
+[[bin]]
+name = "threadlodge"
+path = "src/main.rs"
+
+[dependencies]
+threadlodge-core = { path = "../threadlodge-core" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+directories.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

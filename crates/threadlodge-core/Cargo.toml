@@ -1,0 +1,12 @@
+[package]
+name = "threadlodge-core"
+version.workspace = true
+edition.workspace = true
+description = "Cross-platform core library for ThreadLodge: config schema, OS-scoped rules, IPC protocol, platform traits, tray renderer, updater verification, and Fluent dark theme."
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -3295,8 +3295,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "threadlodge"
-version = "0.6.3"
+name = "threadlodge-core"
+version = "0.6.4"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "directories",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "threadlodge-linux"
+version = "0.6.4"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "directories",
+ "eframe",
+ "libc",
+ "serde",
+ "serde_json",
+ "threadlodge-core",
+]
+
+[[package]]
+name = "threadlodge-windows"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3306,6 +3332,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "threadlodge-core",
  "tray-icon",
  "windows-sys 0.59.0",
  "winresource",

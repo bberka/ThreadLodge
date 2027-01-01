@@ -380,11 +380,49 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOs {
+    #[default]
+    Any,
+    Windows,
+    Linux,
+}
+
+impl RuleOs {
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" | "all" | "both" | "*" => Ok(Self::Any),
+            "windows" | "win" | "win32" => Ok(Self::Windows),
+            "linux" | "unix" => Ok(Self::Linux),
+            other => bail!("Unknown rule OS '{other}' (expected any|windows|linux)."),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+        }
+    }
+
+    pub const fn applies_to_current_os(self) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Windows => cfg!(target_os = "windows"),
+            Self::Linux => cfg!(target_os = "linux"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
     pub id: String,
     pub name: String,
     pub process_name: String,
+    #[serde(default)]
+    pub os: RuleOs,
     #[serde(default)]
     pub executable_path: Option<String>,
     #[serde(default = "default_true")]
@@ -461,6 +499,54 @@ impl Rule {
     pub fn normalized_process_name(&self) -> String {
         normalize_proc_name(&self.process_name)
     }
+
+    pub fn applies_to_current_os(&self) -> bool {
+        self.os.applies_to_current_os()
+    }
+}
+
+/// Clean, GitHub-sync-friendly portable rule bundle (strips machine-local state
+/// like `updated_at`, `anti_stutter_prev_guid`, `ifeo_owned_exes`, tray/window prefs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableRuleFile {
+    pub schema_version: u32,
+    pub rules: Vec<Rule>,
+}
+
+/// Exports rules sorted deterministically for clean GitHub diffs across Windows & Linux.
+pub fn export_portable_rules(path: &Path) -> Result<usize> {
+    let cfg = load_config()?;
+    let mut rules = cfg.rules;
+    rules.sort_by(|a, b| {
+        a.normalized_process_name()
+            .cmp(&b.normalized_process_name())
+            .then_with(|| a.os.label().cmp(b.os.label()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let count = rules.len();
+    let bundle = PortableRuleFile {
+        schema_version: SCHEMA_VERSION,
+        rules,
+    };
+    let data = serde_json::to_string_pretty(&bundle)?;
+    atomic_write_file(path, data.as_bytes())?;
+    Ok(count)
+}
+
+/// Merges a portable rule bundle into the local config transactionally under the config lock.
+pub fn import_portable_rules(path: &Path) -> Result<usize> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read portable rules at {}", path.display()))?;
+    let bundle: PortableRuleFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse portable rules at {}", path.display()))?;
+    let count = bundle.rules.len();
+    update_config(|cfg| {
+        for r in bundle.rules {
+            upsert_rule(&mut cfg.rules, r);
+        }
+        Ok(())
+    })?;
+    Ok(count)
 }
 
 pub fn normalize_proc_name(name: &str) -> String {
@@ -1798,6 +1884,7 @@ fn blank_rule(proc_norm: String, id: String, name: String, enabled: bool) -> Rul
         id,
         name,
         process_name: proc_norm,
+        os: RuleOs::Any,
         executable_path: None,
         enabled,
         priority: None,
@@ -2615,5 +2702,29 @@ DisallowedProcesses=telemetry.exe
             detect_import_source(Path::new("x.json"), r#"{"schema_version":1,"rules":[]}"#),
             ImportSource::ThreadLodgeJson
         );
+    }
+
+    #[test]
+    fn rule_os_scoping_and_defaults() {
+        assert_eq!(RuleOs::parse_loose("win").unwrap(), RuleOs::Windows);
+        assert_eq!(RuleOs::parse_loose("linux").unwrap(), RuleOs::Linux);
+        assert_eq!(RuleOs::parse_loose("all").unwrap(), RuleOs::Any);
+        assert!(RuleOs::parse_loose("beos").is_err());
+        assert!(RuleOs::Any.applies_to_current_os());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(RuleOs::Windows.applies_to_current_os());
+            assert!(!RuleOs::Linux.applies_to_current_os());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!RuleOs::Windows.applies_to_current_os());
+            assert!(RuleOs::Linux.applies_to_current_os());
+        }
+        let r = blank_rule("brave".into(), "id1".into(), "Brave".into(), true);
+        assert_eq!(r.os, RuleOs::Any);
+        let j = serde_json::to_string(&r).unwrap();
+        let back: Rule = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.os, RuleOs::Any);
     }
 }
