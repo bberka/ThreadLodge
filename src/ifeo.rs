@@ -95,15 +95,35 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegDeleteKeyW,
-        RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+        RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
     };
 
     const IFEO_ROOT: &str =
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    const OWNED_MARKER_VALUE: &str = "ThreadLodgeOwned";
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn has_any_value(hkey: HKEY, name: &str) -> bool {
+        let vn = wide(name);
+        let mut ty = 0u32;
+        let mut len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(hkey, vn.as_ptr(), null(), &mut ty, null_mut(), &mut len)
+        };
+        // ERROR_SUCCESS (0) or ERROR_MORE_DATA (234) means a value with this name exists (any type).
+        rc == 0 || rc == 234
+    }
+
+    fn is_allowed_ifeo_value(name: &str) -> bool {
+        matches!(
+            name,
+            "CpuPriorityClass" | "IoPriority" | "PagePriority"
+        )
     }
 
     fn read_dword(hkey: HKEY, name: &str) -> Option<u32> {
@@ -125,6 +145,78 @@ mod imp {
             Some(val)
         } else {
             None
+        }
+    }
+
+    fn read_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let vn = wide(name);
+        let mut buf = vec![0u16; 256];
+        let mut ty = 0u32;
+        let mut len = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                vn.as_ptr(),
+                null(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut len,
+            )
+        };
+        if rc == 0 && ty == REG_SZ {
+            let n = (len as usize / 2).min(buf.len());
+            let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+            Some(String::from_utf16_lossy(&buf[..end]))
+        } else {
+            None
+        }
+    }
+
+    fn write_sz(hkey: HKEY, name: &str, val: &str) -> Result<()> {
+        let vn = wide(name);
+        let vw = wide(val);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                vn.as_ptr(),
+                0,
+                REG_SZ,
+                vw.as_ptr() as *const u8,
+                (vw.len() * 2) as u32,
+            )
+        };
+        if rc != 0 {
+            bail!("RegSetValueExW({name}) failed (code {rc})");
+        }
+        Ok(())
+    }
+
+    fn count_values(hkey: HKEY) -> Option<u32> {
+        const ERROR_NO_MORE_ITEMS: u32 = 259;
+        let mut idx = 0u32;
+        loop {
+            let mut nb = [0u16; 260];
+            let mut nl = nb.len() as u32;
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    nb.as_mut_ptr(),
+                    &mut nl,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                return Some(idx);
+            }
+            if rc != 0 {
+                // Any other error (e.g. ERROR_MORE_DATA for oversized value name) fails closed.
+                return None;
+            }
+            idx += 1;
         }
     }
 
@@ -183,9 +275,11 @@ mod imp {
                 let cpu = read_dword(phk, "CpuPriorityClass");
                 let io = read_dword(phk, "IoPriority");
                 let page = read_dword(phk, "PagePriority");
+                let marker = read_sz(phk, OWNED_MARKER_VALUE);
                 unsafe { RegCloseKey(phk) };
                 if cpu.is_some() || io.is_some() || page.is_some() {
-                    let owned = owned_exes.iter().any(|o| o.eq_ignore_ascii_case(&exe));
+                    let owned = marker.is_some()
+                        || owned_exes.iter().any(|o| o.eq_ignore_ascii_case(&exe));
                     out.push(IfeoEntry {
                         exe_name: exe,
                         cpu_priority: cpu,
@@ -217,7 +311,7 @@ mod imp {
                 0,
                 null(),
                 0,
-                KEY_SET_VALUE,
+                KEY_READ | KEY_SET_VALUE,
                 null(),
                 &mut hkey,
                 &mut disp,
@@ -226,17 +320,44 @@ mod imp {
         if rc != 0 {
             bail!("RegCreateKeyExW failed (code {rc}) — Administrator required.");
         }
+        // Track only individual values created/managed by ThreadLodge; never overwrite/claim external values.
+        let mut owned_vals: Vec<String> = read_sz(hkey, OWNED_MARKER_VALUE)
+            .map(|s| {
+                s.split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| is_allowed_ifeo_value(v))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut wrote_any = false;
         let mut res = Ok(());
+        let mut write_tracked = |val_name: &str, v: u32| -> Result<()> {
+            let existed = has_any_value(hkey, val_name);
+            if existed && !owned_vals.iter().any(|o| o.eq_ignore_ascii_case(val_name)) {
+                bail!("PerfOptions\\{val_name} already exists and is not owned by ThreadLodge; refusing to overwrite.");
+            }
+            write_dword(hkey, val_name, v)?;
+            if !owned_vals.iter().any(|o| o.eq_ignore_ascii_case(val_name)) {
+                owned_vals.push(val_name.to_string());
+            }
+            // Persist ownership marker immediately after each successful write so partial failures remain tracked.
+            write_sz(hkey, OWNED_MARKER_VALUE, &owned_vals.join(","))?;
+            wrote_any = true;
+            Ok(())
+        };
+
         if let Some(p) = rule.priority {
-            res = res.and_then(|_| write_dword(hkey, "CpuPriorityClass", priority_to_ifeo(p)));
+            res = res.and_then(|_| write_tracked("CpuPriorityClass", priority_to_ifeo(p)));
         }
         if let Some(io) = rule.io_priority {
-            res = res.and_then(|_| write_dword(hkey, "IoPriority", io_to_ifeo(io)));
+            res = res.and_then(|_| write_tracked("IoPriority", io_to_ifeo(io)));
         }
         if let Some(pg) = rule.page_priority {
-            res = res.and_then(|_| write_dword(hkey, "PagePriority", pg.clamp(1, 5)));
+            res = res.and_then(|_| write_tracked("PagePriority", pg.clamp(1, 5)));
         }
         unsafe { RegCloseKey(hkey) };
+        let _ = wrote_any;
         res?;
         Ok(exe)
     }
@@ -245,9 +366,48 @@ mod imp {
         let exe = sanitize_ifeo_exe(exe_name)?;
         let perf = format!(r"{IFEO_ROOT}\{exe}\PerfOptions");
         let pw = wide(&perf);
-        let rc = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, pw.as_ptr()) };
-        if rc != 0 && rc != 2 {
-            bail!("RegDeleteKeyW({perf}) failed (code {rc}) — Administrator required.");
+        let mut hkey: HKEY = null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                pw.as_ptr(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc == 2 {
+            return Ok(());
+        }
+        if rc != 0 {
+            bail!("RegOpenKeyExW({perf}) failed (code {rc}) — Administrator required.");
+        }
+        let Some(marker) = read_sz(hkey, OWNED_MARKER_VALUE) else {
+            unsafe { RegCloseKey(hkey) };
+            bail!("Refusing to delete external PerfOptions key for '{exe}' (no ThreadLodge ownership marker).");
+        };
+        for name in marker
+            .split(',')
+            .map(str::trim)
+            .filter(|s| is_allowed_ifeo_value(s))
+        {
+            let nw = wide(name);
+            let dr = unsafe { RegDeleteValueW(hkey, nw.as_ptr()) };
+            if dr != 0 && dr != 2 {
+                unsafe { RegCloseKey(hkey) };
+                bail!("RegDeleteValueW({name}) failed (code {dr})");
+            }
+        }
+        let mw = wide(OWNED_MARKER_VALUE);
+        let _ = unsafe { RegDeleteValueW(hkey, mw.as_ptr()) };
+        let remaining = count_values(hkey);
+        unsafe { RegCloseKey(hkey) };
+        // Delete PerfOptions subkey ONLY if enumeration succeeded with zero remaining values.
+        if remaining == Some(0) {
+            let rc_del = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, pw.as_ptr()) };
+            if rc_del != 0 && rc_del != 2 {
+                bail!("RegDeleteKeyW({perf}) failed (code {rc_del}) — Administrator required.");
+            }
         }
         Ok(())
     }

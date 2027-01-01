@@ -322,6 +322,19 @@ mod imp {
         if !conn.is_tcp_v4_closeable {
             bail!("Only active IPv4 TCP connections can be closed via SetTcpEntry.");
         }
+        // Revalidate current owner PID and exact endpoint tuple before closing.
+        let current = list_connections(&HashMap::new());
+        let still_owned = current.iter().any(|c| {
+            c.is_tcp_v4_closeable
+                && c.pid == conn.pid
+                && c.local_addr_raw == conn.local_addr_raw
+                && c.local_port_raw == conn.local_port_raw
+                && c.remote_addr_raw == conn.remote_addr_raw
+                && c.remote_port_raw == conn.remote_port_raw
+        });
+        if !still_owned {
+            bail!("Connection owner or endpoint changed since refresh. Refresh Network tab and retry.");
+        }
         let mut row = MibTcpRow {
             state: MIB_TCP_STATE_DELETE_TCB,
             local_addr: conn.local_addr_raw,

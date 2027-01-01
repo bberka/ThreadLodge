@@ -119,41 +119,57 @@ mod imp {
         let mut hkey: HKEY = std::ptr::null_mut();
         let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
         if rc == 0 {
-            unsafe {
-                let _ = RegDeleteValueW(hkey, name.as_ptr());
-                RegCloseKey(hkey);
+            let del_rc = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+            unsafe { RegCloseKey(hkey) };
+            // 2 == ERROR_FILE_NOT_FOUND (already removed)
+            if del_rc != 0 && del_rc != 2 {
+                bail!("RegDeleteValueW failed with code {del_rc}");
             }
+        } else if rc != 2 {
+            bail!("RegOpenKeyExW failed with code {rc}");
         }
-        Ok(status())
+        let st = status();
+        if st.enabled {
+            bail!("Autostart entry is still enabled after removal");
+        }
+        Ok(st)
     }
 
-    fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
+    fn set_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<()> {
         let n = to_wide(name);
         let v = to_wide(value);
-        unsafe {
-            let _ = RegSetValueExW(
+        let rc = unsafe {
+            RegSetValueExW(
                 hkey,
                 n.as_ptr(),
                 0,
                 REG_SZ,
                 v.as_ptr() as *const u8,
                 (v.len() * 2) as u32,
-            );
+            )
+        };
+        if rc != 0 {
+            bail!("RegSetValueExW({name}) failed with code {rc}");
         }
+        Ok(())
     }
 
-    fn set_reg_dword(hkey: HKEY, name: &str, value: u32) {
+    fn set_reg_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
         let n = to_wide(name);
-        unsafe {
-            let _ = RegSetValueExW(
+        let rc = unsafe {
+            RegSetValueExW(
                 hkey,
                 n.as_ptr(),
                 0,
                 REG_DWORD,
                 &value as *const u32 as *const u8,
                 4,
-            );
+            )
+        };
+        if rc != 0 {
+            bail!("RegSetValueExW({name}) failed with code {rc}");
         }
+        Ok(())
     }
 
     fn create_key(subkey: &str) -> Result<HKEY> {
@@ -194,31 +210,38 @@ mod imp {
 
         // Register in Add/Remove Programs (HKCU, no admin required).
         let hk = create_key(UNINSTALL_KEY)?;
-        set_reg_sz(hk, "DisplayName", "ThreadLodge");
-        set_reg_sz(hk, "DisplayVersion", env!("CARGO_PKG_VERSION"));
-        set_reg_sz(hk, "Publisher", "bberka");
-        set_reg_sz(hk, "DisplayIcon", &format!("{target_str},0"));
-        set_reg_sz(hk, "InstallLocation", &dir_str);
-        set_reg_sz(hk, "UninstallString", &format!("\"{target_str}\" uninstall"));
-        set_reg_sz(
-            hk,
-            "URLInfoAbout",
-            "https://github.com/bberka/ThreadLodge",
-        );
-        set_reg_dword(hk, "NoModify", 1);
-        set_reg_dword(hk, "NoRepair", 1);
-        set_reg_dword(hk, "EstimatedSize", size_kb);
+        let res = (|| -> Result<()> {
+            set_reg_sz(hk, "DisplayName", "ThreadLodge")?;
+            set_reg_sz(hk, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
+            set_reg_sz(hk, "Publisher", "bberka")?;
+            set_reg_sz(hk, "DisplayIcon", &format!("{target_str},0"))?;
+            set_reg_sz(hk, "InstallLocation", &dir_str)?;
+            set_reg_sz(hk, "UninstallString", &format!("\"{target_str}\" uninstall"))?;
+            set_reg_sz(hk, "URLInfoAbout", "https://github.com/bberka/ThreadLodge")?;
+            set_reg_dword(hk, "NoModify", 1)?;
+            set_reg_dword(hk, "NoRepair", 1)?;
+            set_reg_dword(hk, "EstimatedSize", size_kb)?;
+            Ok(())
+        })();
         unsafe { RegCloseKey(hk) };
+        res?;
 
         // Register App Paths so `threadlodge` works from Win+R / ShellExecute.
         let ap = create_key(APP_PATHS_KEY)?;
-        set_reg_sz(ap, "", &target_str);
-        set_reg_sz(ap, "Path", &dir_str);
+        let res = (|| -> Result<()> {
+            set_reg_sz(ap, "", &target_str)?;
+            set_reg_sz(ap, "Path", &dir_str)?;
+            Ok(())
+        })();
         unsafe { RegCloseKey(ap) };
+        res?;
 
         if enable_autostart {
             let cmd = format!("\"{target_str}\" gui --guard --minimized");
-            let _ = install(Some(&cmd))?;
+            let st = install(Some(&cmd))?;
+            if !st.enabled {
+                bail!("Autostart registration did not persist.");
+            }
         }
 
         Ok(InstallStatus {
@@ -267,6 +290,20 @@ mod imp {
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
+    }
+
+    /// One-time elevated relaunch command (does NOT create a permanent scheduled task).
+    pub fn elevate_once_ps_command(exe_override: Option<&str>) -> String {
+        let exe = exe_override
+            .map(String::from)
+            .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| {
+                default_install_dir()
+                    .join("threadlodge.exe")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        format!("Start-Process -FilePath '{exe}' -ArgumentList 'gui','--guard' -Verb RunAs")
     }
 
     pub fn admin_autostart_ps_command(exe_override: Option<&str>) -> String {
@@ -335,7 +372,11 @@ mod imp {
         }
         // Remove the standard HKCU Run entry so ThreadLodge doesn't start twice at logon.
         let _ = remove();
-        Ok(admin_status())
+        let st = admin_status();
+        if !st.enabled {
+            bail!("Task Scheduler registration reported success, but query did not find task '{ADMIN_TASK_NAME}'.");
+        }
+        Ok(st)
     }
 
     pub fn remove_admin() -> Result<AutostartStatus> {
@@ -346,7 +387,11 @@ mod imp {
                 bail!("Task Scheduler delete failed: {err}");
             }
         }
-        Ok(admin_status())
+        let st = admin_status();
+        if st.enabled {
+            bail!("Task Scheduler task '{ADMIN_TASK_NAME}' is still present after delete.");
+        }
+        Ok(st)
     }
 }
 
@@ -375,6 +420,9 @@ mod imp {
     pub fn is_registered() -> bool {
         false
     }
+    pub fn elevate_once_ps_command(_: Option<&str>) -> String {
+        String::new()
+    }
     pub fn admin_autostart_ps_command(_: Option<&str>) -> String {
         String::new()
     }
@@ -394,6 +442,6 @@ mod imp {
 }
 
 pub use imp::{
-    admin_autostart_ps_command, admin_status, install, install_admin, install_app, is_registered,
-    remove, remove_admin, status, uninstall_app,
+    admin_autostart_ps_command, admin_status, elevate_once_ps_command, install, install_admin,
+    install_app, is_registered, remove, remove_admin, status, uninstall_app,
 };

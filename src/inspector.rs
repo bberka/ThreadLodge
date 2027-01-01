@@ -36,6 +36,10 @@ pub fn sha256_bytes_hex(bytes: &[u8]) -> Option<String> {
     imp::sha256_bytes_hex(bytes)
 }
 
+pub fn is_valid_signature(sig: &str) -> bool {
+    imp::is_valid_signature(sig)
+}
+
 pub fn inspect_process(
     pid: u32,
     creation_time_100ns: u64,
@@ -270,6 +274,10 @@ mod imp {
         }
     }
 
+    pub fn is_valid_signature(sig: &str) -> bool {
+        sig == "Valid (Authenticode)"
+    }
+
     fn list_threads(pid: u32) -> Vec<ThreadInfo> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
@@ -400,6 +408,9 @@ mod imp {
     }
     pub fn verify_authenticode(_: &str) -> String {
         "Unsupported".into()
+    }
+    pub fn is_valid_signature(_: &str) -> bool {
+        false
     }
     fn expected_mismatch(pid: u32, expected_ct: u64) -> bool {
         if expected_ct == 0 {

@@ -1,5 +1,5 @@
 use crate::config::{
-    GpuPreference, GpuPriority, IoPriority, MemoryPriority, PriorityClass, Rule, normalize_proc_name,
+    GpuPreference, IoPriority, MemoryPriority, PriorityClass, Rule, normalize_proc_name,
 };
 use crate::topology::CpuTopology;
 use anyhow::{Result, bail};
@@ -180,6 +180,7 @@ mod imp {
     const ES_SYSTEM_REQUIRED: u32 = 0x00000001;
     const ES_DISPLAY_REQUIRED: u32 = 0x00000002;
     const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
     const JOB_OBJECT_CPU_RATE_CONTROL_INFO_CLASS: i32 = 15;
     const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x1;
     const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x4;
@@ -351,6 +352,7 @@ mod imp {
         fn ShowWindow(hwnd: HANDLE, n_cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: HANDLE) -> i32;
         fn BringWindowToTop(hwnd: HANDLE) -> i32;
+        fn PostMessageW(hwnd: HANDLE, msg: u32, w_param: usize, l_param: isize) -> i32;
         fn GetWindowTextLengthW(hwnd: HANDLE) -> i32;
         fn GetWindowTextW(hwnd: HANDLE, string: *mut u16, max_count: i32) -> i32;
     }
@@ -395,6 +397,8 @@ mod imp {
             cpu_set_id_count: u32,
         ) -> i32;
         fn SetProcessPriorityBoost(h_process: HANDLE, b_disable_priority_boost: i32) -> i32;
+        fn GetProcessPriorityBoost(h_process: HANDLE, p_disable_priority_boost: *mut i32) -> i32;
+        fn GetProcessIdOfThread(thread: HANDLE) -> u32;
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> HANDLE;
         fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
@@ -478,7 +482,7 @@ mod imp {
         map
     }
 
-    fn query_exe_path(pid: u32) -> Option<String> {
+    pub fn query_exe_path(pid: u32) -> Option<String> {
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if raw.is_null() {
             return None;
@@ -493,6 +497,49 @@ mod imp {
                 None
             }
         }
+    }
+
+    /// Retryable topology cache: rejects empty detections so failed queries are retried
+    /// instead of permanently pinned for the lifetime of the process.
+    pub fn cached_topology() -> CpuTopology {
+        static TOPO: std::sync::RwLock<Option<CpuTopology>> = std::sync::RwLock::new(None);
+        if let Ok(guard) = TOPO.read()
+            && let Some(ref t) = *guard
+            && t.logical_cpus > 0
+            && !t.sets.is_empty()
+        {
+            return t.clone();
+        }
+        let detected = CpuTopology::detect();
+        if detected.logical_cpus > 0 && !detected.sets.is_empty() {
+            if let Ok(mut guard) = TOPO.write() {
+                *guard = Some(detected.clone());
+            }
+        }
+        detected
+    }
+
+    /// Single system-wide thread snapshot grouped by owning PID.
+    /// Returns `None` if the snapshot itself fails so callers can distinguish
+    /// snapshot failure from a process that genuinely has zero threads.
+    pub fn snapshot_threads_by_pid() -> Option<HashMap<u32, Vec<u32>>> {
+        let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap_raw == INVALID_HANDLE_VALUE || snap_raw.is_null() {
+            return None;
+        }
+        let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let snap = OwnedHandle(snap_raw);
+        let mut te: THREADENTRY32 = unsafe { zeroed() };
+        te.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut ok = unsafe { Thread32First(snap.0, &mut te) };
+        while ok != 0 {
+            if te.th32OwnerProcessID > 4 {
+                map.entry(te.th32OwnerProcessID).or_default().push(te.th32ThreadID);
+            }
+            te.dwSize = size_of::<THREADENTRY32>() as u32;
+            ok = unsafe { Thread32Next(snap.0, &mut te) };
+        }
+        Some(map)
     }
 
     pub fn memory_status() -> MemoryStatus {
@@ -697,9 +744,8 @@ mod imp {
         1
     }
 
-    /// Shows, restores, and focuses this process's main window by exact title even if hidden.
-    pub fn show_own_window(title: &str) -> bool {
-        let pid = unsafe { GetCurrentProcessId() };
+    /// Shows, restores, and focuses a target PID's main window by exact title even if hidden.
+    pub fn show_window_by_pid(pid: u32, title: &str) -> bool {
         let mut state = ShowTarget {
             pid,
             title,
@@ -722,6 +768,37 @@ mod imp {
         } else {
             false
         }
+    }
+
+    /// Shows, restores, and focuses this process's main window by exact title even if hidden.
+    pub fn show_own_window(title: &str) -> bool {
+        show_window_by_pid(unsafe { GetCurrentProcessId() }, title)
+    }
+
+    /// Posts `WM_CLOSE` to a target PID's main window by exact title even if hidden.
+    pub fn post_close_window_by_pid(pid: u32, title: &str) -> bool {
+        const WM_CLOSE: u32 = 0x0010;
+        let mut state = ShowTarget {
+            pid,
+            title,
+            found: None,
+        };
+        unsafe {
+            EnumWindows(
+                Some(find_own_window_cb),
+                &mut state as *mut ShowTarget<'_> as isize,
+            );
+        }
+        if let Some(hwnd) = state.found {
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 }
+        } else {
+            false
+        }
+    }
+
+    /// Posts `WM_CLOSE` to this process's main window by exact title even if hidden.
+    pub fn post_close_own_window(title: &str) -> bool {
+        post_close_window_by_pid(unsafe { GetCurrentProcessId() }, title)
     }
 
     pub fn get_process_priority(pid: u32) -> Option<PriorityClass> {
@@ -829,6 +906,75 @@ mod imp {
         Ok(())
     }
 
+    pub fn get_process_io_priority(pid: u32) -> Option<IoPriority> {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        let mut val: u32 = 0;
+        let mut ret: u32 = 0;
+        let st = unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                PROCESS_IO_PRIORITY,
+                &mut val as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret,
+            )
+        };
+        if st == 0 {
+            IoPriority::from_win32(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_process_page_priority(pid: u32) -> Option<u32> {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        let mut val: u32 = 0;
+        let mut ret: u32 = 0;
+        let st = unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                PROCESS_PAGE_PRIORITY,
+                &mut val as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret,
+            )
+        };
+        if st == 0 {
+            Some(val.clamp(1, 5))
+        } else {
+            None
+        }
+    }
+
+    pub fn get_process_priority_boost_disabled(pid: u32) -> Option<bool> {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        let mut disabled: i32 = 0;
+        if unsafe { GetProcessPriorityBoost(handle.0, &mut disabled) } != 0 {
+            Some(disabled != 0)
+        } else {
+            None
+        }
+    }
+
+    pub fn verify_pid_identity(pid: u32, expected_creation_100ns: u64) -> bool {
+        if pid <= 4 || expected_creation_100ns == 0 {
+            return false;
+        }
+        process_creation_time(pid) == Some(expected_creation_100ns)
+    }
+
     pub fn set_process_priority_boost_disabled(pid: u32, disable: bool) -> Result<()> {
         let raw = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
         if raw.is_null() {
@@ -837,19 +983,6 @@ mod imp {
         let handle = OwnedHandle(raw);
         if unsafe { SetProcessPriorityBoost(handle.0, if disable { 1 } else { 0 }) } == 0 {
             bail!("SetProcessPriorityBoost failed for PID {pid}");
-        }
-        Ok(())
-    }
-
-    pub fn set_process_gpu_priority(pid: u32, prio: GpuPriority) -> Result<()> {
-        let raw = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
-        if raw.is_null() {
-            bail!("OpenProcess failed for PID {pid}");
-        }
-        let handle = OwnedHandle(raw);
-        let st = unsafe { D3DKMTSetProcessSchedulingPriorityClass(handle.0, prio.to_d3dkmt()) };
-        if st != 0 {
-            bail!("D3DKMTSetProcessSchedulingPriorityClass failed (0x{st:08x})");
         }
         Ok(())
     }
@@ -916,6 +1049,69 @@ mod imp {
         Ok(((before - after).max(0.0) * 10.0).round() / 10.0)
     }
 
+    fn set_cpu_set_ids_on_handle(
+        pid: u32,
+        handle: HANDLE,
+        ids: &[u32],
+        tids: Option<&[u32]>,
+    ) -> Result<u32> {
+        if ids.is_empty() {
+            if unsafe { SetProcessDefaultCpuSets(handle, std::ptr::null(), 0) } == 0 {
+                bail!("Failed to clear CPU Sets for PID {pid}");
+            }
+        } else if unsafe { SetProcessDefaultCpuSets(handle, ids.as_ptr(), ids.len() as u32) } == 0 {
+            bail!("SetProcessDefaultCpuSets failed for PID {pid}");
+        }
+
+        let mut updated = 0u32;
+        let apply_tid = |tid: u32| -> bool {
+            let th_raw = unsafe {
+                OpenThread(
+                    THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    tid,
+                )
+            };
+            if th_raw.is_null() {
+                return false;
+            }
+            let th = OwnedHandle(th_raw);
+            // Guard against recycled thread IDs now owned by a different process.
+            if unsafe { GetProcessIdOfThread(th.0) } != pid {
+                return false;
+            }
+            let res = if ids.is_empty() {
+                unsafe { SetThreadSelectedCpuSets(th.0, std::ptr::null(), 0) }
+            } else {
+                unsafe { SetThreadSelectedCpuSets(th.0, ids.as_ptr(), ids.len() as u32) }
+            };
+            res != 0
+        };
+
+        if let Some(list) = tids {
+            for &tid in list {
+                if apply_tid(tid) {
+                    updated += 1;
+                }
+            }
+        } else {
+            let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snap_raw != INVALID_HANDLE_VALUE && !snap_raw.is_null() {
+                let snap = OwnedHandle(snap_raw);
+                let mut te: THREADENTRY32 = unsafe { zeroed() };
+                te.dwSize = size_of::<THREADENTRY32>() as u32;
+                let mut ok = unsafe { Thread32First(snap.0, &mut te) };
+                while ok != 0 {
+                    if te.th32OwnerProcessID == pid && apply_tid(te.th32ThreadID) {
+                        updated += 1;
+                    }
+                    ok = unsafe { Thread32Next(snap.0, &mut te) };
+                }
+            }
+        }
+        Ok(updated)
+    }
+
     /// Sets CPU Sets for BOTH future threads (`SetProcessDefaultCpuSets`) and all existing threads (`SetThreadSelectedCpuSets`).
     pub fn set_process_cpu_set_ids(pid: u32, ids: &[u32]) -> Result<u32> {
         let raw = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
@@ -923,88 +1119,58 @@ mod imp {
             bail!("OpenProcess failed for PID {pid}");
         }
         let handle = OwnedHandle(raw);
-        if ids.is_empty() {
-            if unsafe { SetProcessDefaultCpuSets(handle.0, std::ptr::null(), 0) } == 0 {
-                bail!("Failed to clear CPU Sets for PID {pid}");
-            }
-        } else if unsafe { SetProcessDefaultCpuSets(handle.0, ids.as_ptr(), ids.len() as u32) } == 0 {
-            bail!("SetProcessDefaultCpuSets failed for PID {pid}");
-        }
+        set_cpu_set_ids_on_handle(pid, handle.0, ids, None)
+    }
 
-        // Also apply to already-running threads.
+    fn set_ideal_processors_spread_with_tids(
+        pid: u32,
+        allowed_logical: &[u32],
+        tids: Option<&[u32]>,
+    ) -> Result<u32> {
+        if allowed_logical.is_empty() {
+            return Ok(0);
+        }
         let mut updated = 0u32;
-        let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap_raw != INVALID_HANDLE_VALUE && !snap_raw.is_null() {
+        let mut idx = 0usize;
+        let mut apply_tid = |tid: u32| {
+            let th_raw = unsafe {
+                OpenThread(
+                    THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    tid,
+                )
+            };
+            if !th_raw.is_null() {
+                let th = OwnedHandle(th_raw);
+                if unsafe { GetProcessIdOfThread(th.0) } != pid {
+                    return;
+                }
+                let cpu = allowed_logical[idx % allowed_logical.len()];
+                idx += 1;
+                if unsafe { SetThreadIdealProcessor(th.0, cpu) } != u32::MAX {
+                    updated += 1;
+                }
+            }
+        };
+        if let Some(list) = tids {
+            for &tid in list {
+                apply_tid(tid);
+            }
+        } else {
+            let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snap_raw == INVALID_HANDLE_VALUE || snap_raw.is_null() {
+                bail!("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed");
+            }
             let snap = OwnedHandle(snap_raw);
             let mut te: THREADENTRY32 = unsafe { zeroed() };
             te.dwSize = size_of::<THREADENTRY32>() as u32;
             let mut ok = unsafe { Thread32First(snap.0, &mut te) };
             while ok != 0 {
                 if te.th32OwnerProcessID == pid {
-                    let th_raw = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, te.th32ThreadID) };
-                    if !th_raw.is_null() {
-                        let th = OwnedHandle(th_raw);
-                        let res = if ids.is_empty() {
-                            unsafe { SetThreadSelectedCpuSets(th.0, std::ptr::null(), 0) }
-                        } else {
-                            unsafe { SetThreadSelectedCpuSets(th.0, ids.as_ptr(), ids.len() as u32) }
-                        };
-                        if res != 0 {
-                            updated += 1;
-                        }
-                    }
+                    apply_tid(te.th32ThreadID);
                 }
                 ok = unsafe { Thread32Next(snap.0, &mut te) };
             }
-        }
-        Ok(updated)
-    }
-
-    pub fn set_process_cpu_sets(pid: u32, logical_indices: &[u32]) -> Result<u32> {
-        let topo = CpuTopology::detect();
-        if logical_indices.is_empty() {
-            return set_process_cpu_set_ids(pid, &[]);
-        }
-        let ids: Vec<u32> = topo
-            .sets
-            .iter()
-            .filter(|s| logical_indices.contains(&s.logical_index))
-            .map(|s| s.id)
-            .collect();
-        if ids.is_empty() {
-            bail!("No matching CPU Set IDs for indices {logical_indices:?}");
-        }
-        set_process_cpu_set_ids(pid, &ids)
-    }
-
-    /// Spreads threads round-robin across `allowed_logical` instead of piling all threads onto one core.
-    pub fn set_process_ideal_processors_spread(pid: u32, allowed_logical: &[u32]) -> Result<u32> {
-        if allowed_logical.is_empty() {
-            return Ok(0);
-        }
-        let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap_raw == INVALID_HANDLE_VALUE || snap_raw.is_null() {
-            bail!("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed");
-        }
-        let snap = OwnedHandle(snap_raw);
-        let mut te: THREADENTRY32 = unsafe { zeroed() };
-        te.dwSize = size_of::<THREADENTRY32>() as u32;
-        let mut updated = 0u32;
-        let mut idx = 0usize;
-        let mut ok = unsafe { Thread32First(snap.0, &mut te) };
-        while ok != 0 {
-            if te.th32OwnerProcessID == pid {
-                let th_raw = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, te.th32ThreadID) };
-                if !th_raw.is_null() {
-                    let th = OwnedHandle(th_raw);
-                    let cpu = allowed_logical[idx % allowed_logical.len()];
-                    idx += 1;
-                    if unsafe { SetThreadIdealProcessor(th.0, cpu) } != u32::MAX {
-                        updated += 1;
-                    }
-                }
-            }
-            ok = unsafe { Thread32Next(snap.0, &mut te) };
         }
         Ok(updated)
     }
@@ -1034,11 +1200,21 @@ mod imp {
             return Ok(());
         }
 
-        let proc_raw = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        let proc_raw = unsafe {
+            OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
         if proc_raw.is_null() {
             bail!("OpenProcess(JOB) failed for PID {pid}");
         }
         let proc_handle = OwnedHandle(proc_raw);
+        let actual_ct = handle_creation_time_100ns(proc_handle.0)?;
+        if creation_time != 0 && actual_ct != creation_time {
+            bail!("PID {pid} identity changed before Job assignment (creation time mismatch)");
+        }
         let job_raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job_raw.is_null() {
             bail!("CreateJobObjectW failed");
@@ -1260,7 +1436,6 @@ mod imp {
                 .map(|p| p.creation_time_100ns)
                 .unwrap_or(0)
         };
-        let by_pid: HashMap<u32, &ProcessEntry> = procs.iter().map(|p| (p.pid, p)).collect();
         let mut to_kill: Vec<(u32, u64)> = Vec::new();
         let mut stack: Vec<(u32, u64)> = vec![(pid, root_ct)];
         let mut seen = std::collections::HashSet::new();
@@ -1279,7 +1454,6 @@ mod imp {
                 }
             }
         }
-        let _ = by_pid;
         let mut killed = 0usize;
         let mut failed: Vec<String> = Vec::new();
         let mut root_err: Option<String> = None;
@@ -1767,6 +1941,7 @@ mod imp {
         let mut buf: Vec<u8> = vec![0u8; buf_size as usize];
         let mut ret_len: u32 = 0;
 
+        let mut query_ok = false;
         for _ in 0..6 {
             let st = unsafe {
                 NtQuerySystemInformation(
@@ -1777,15 +1952,29 @@ mod imp {
                 )
             };
             if st == 0 {
+                query_ok = true;
                 break;
             }
             if st == STATUS_INFO_LENGTH_MISMATCH {
-                buf_size = ret_len.saturating_add(128 * 1024).max(buf_size * 2);
+                buf_size = ret_len.saturating_add(128 * 1024).max(buf_size.saturating_mul(2));
+                if buf_size > 128 * 1024 * 1024 {
+                    return Vec::new();
+                }
                 buf.resize(buf_size as usize, 0);
             } else {
                 return Vec::new();
             }
         }
+        if !query_ok {
+            return Vec::new();
+        }
+        let valid_len = if ret_len > 0 {
+            (ret_len as usize).min(buf.len())
+        } else {
+            buf.len()
+        };
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start.saturating_add(valid_len);
 
         let mut titles = if include_meta {
             collect_window_titles()
@@ -1810,20 +1999,25 @@ mod imp {
         // 232: ReadTransferCount (i64 bytes)
         // 240: WriteTransferCount (i64 bytes)
         const MIN_ENTRY: usize = 256;
-        let read_u16 = |o: usize| u16::from_le_bytes(buf[o..o + 2].try_into().unwrap());
-        let read_u32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
-        let read_u64 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+        let read_u16 = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
+        let read_u32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let read_u64 = |o: usize| {
+            u64::from_le_bytes([
+                buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6],
+                buf[o + 7],
+            ])
+        };
 
         let mut out = Vec::with_capacity(512);
         let mut offset = 0usize;
-        while offset + MIN_ENTRY <= buf.len() {
+        while offset.saturating_add(MIN_ENTRY) <= valid_len {
             let next_off = read_u32(offset) as usize;
             let threads = read_u32(offset + 4);
             let creation_time = read_u64(offset + 32);
             let user_time = read_u64(offset + 40);
             let kernel_time = read_u64(offset + 48);
             let img_len_bytes = read_u16(offset + 56) as usize;
-            let img_ptr = read_u64(offset + 64) as *const u16;
+            let img_addr = read_u64(offset + 64) as usize;
             let pid = read_u64(offset + 80) as u32;
             let parent_pid = read_u64(offset + 88) as u32;
             let handles = read_u32(offset + 96);
@@ -1835,10 +2029,19 @@ mod imp {
 
             let name = if pid == 0 {
                 "[System Process]".into()
-            } else if !img_ptr.is_null() && img_len_bytes >= 2 {
-                let u16_len = (img_len_bytes / 2).min(260);
-                let slice = unsafe { std::slice::from_raw_parts(img_ptr, u16_len) };
-                String::from_utf16_lossy(slice)
+            } else if img_addr != 0 && img_len_bytes >= 2 && (img_addr % 2 == 0) && (img_len_bytes % 2 == 0) {
+                let capped_bytes = img_len_bytes.min(260 * 2);
+                // Decode strictly from verified bounds inside the returned buffer.
+                if img_addr >= buf_start && img_addr.saturating_add(capped_bytes) <= buf_end {
+                    let rel = img_addr - buf_start;
+                    let mut chars = Vec::with_capacity(capped_bytes / 2);
+                    for chunk in buf[rel..rel + capped_bytes].chunks_exact(2) {
+                        chars.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    }
+                    String::from_utf16_lossy(&chars)
+                } else {
+                    format!("PID {pid}")
+                }
             } else {
                 format!("PID {pid}")
             };
@@ -1873,15 +2076,27 @@ mod imp {
                 gpu_shared_mb: 0.0,
             });
 
-            if next_off == 0 {
+            if next_off == 0 || next_off < MIN_ENTRY || (next_off % 8) != 0 {
                 break;
             }
-            offset = offset.saturating_add(next_off);
+            let next = offset.saturating_add(next_off);
+            if next <= offset || next >= valid_len {
+                break;
+            }
+            offset = next;
         }
         out
     }
 
-    pub fn apply_rule_to_process(proc_entry: &ProcessEntry, rule: &Rule, dry_run: bool) -> ApplyOutcome {
+    /// Fast batch variant: reuses one cached `CpuTopology`, one pre-snapshotted thread map,
+    /// and a single `OpenProcess(PROCESS_SET_INFORMATION)` handle across all rule mutations.
+    pub fn apply_rule_to_process_ctx(
+        proc_entry: &ProcessEntry,
+        rule: &Rule,
+        dry_run: bool,
+        topo: &CpuTopology,
+        thread_map: Option<&HashMap<u32, Vec<u32>>>,
+    ) -> ApplyOutcome {
         let mut outcome = ApplyOutcome {
             pid: proc_entry.pid,
             name: proc_entry.name.clone(),
@@ -1890,9 +2105,6 @@ mod imp {
             skipped_reason: None,
             errors: Vec::new(),
         };
-
-        let topo = (rule.cpu_preset.is_some() || rule.ideal_processor.is_some())
-            .then(CpuTopology::detect);
 
         if dry_run {
             if rule.disallowed.unwrap_or(false) {
@@ -1949,39 +2161,108 @@ mod imp {
             return outcome;
         }
 
+        let pid = proc_entry.pid;
+        let tids = thread_map.and_then(|m| m.get(&pid).map(|v| v.as_slice()));
+
+        // Open ONE shared PROCESS_SET_INFORMATION handle for all kernel mutations on this PID.
+        let needs_set_info = rule.priority.is_some()
+            || rule.cpu_preset.is_some()
+            || rule.affinity_mask.is_some()
+            || rule.cpu_sets.is_some()
+            || rule.io_priority.is_some()
+            || rule.memory_priority.is_some()
+            || rule.page_priority.is_some()
+            || rule.gpu_priority.is_some()
+            || rule.keep_precise_timers.is_some()
+            || rule.efficiency_mode.is_some();
+
+        let shared_handle = if needs_set_info {
+            let raw = unsafe {
+                OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            };
+            if raw.is_null() {
+                None
+            } else {
+                let h = OwnedHandle(raw);
+                // Verify creation time to avoid mutating a recycled PID.
+                if proc_entry.creation_time_100ns != 0 {
+                    match handle_creation_time_100ns(h.0) {
+                        Ok(ct) if ct == proc_entry.creation_time_100ns => Some(h),
+                        _ => {
+                            outcome.skipped_reason = Some("PID identity changed before apply".into());
+                            return outcome;
+                        }
+                    }
+                } else {
+                    Some(h)
+                }
+            }
+        } else {
+            None
+        };
+
         if let Some(p) = rule.priority {
-            match set_process_priority(proc_entry.pid, p) {
-                Ok(()) => outcome.applied.push(format!("priority={p:?}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                if unsafe { SetPriorityClass(h.0, p.to_win32()) } != 0 {
+                    outcome.applied.push(format!("priority={p:?}"));
+                } else {
+                    outcome.errors.push(format!("SetPriorityClass failed for PID {pid} ({p:?})"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
-        if let Some(preset) = rule.cpu_preset
-            && let Some(ref t) = topo
-        {
-            let (ids, _logical, _mask) = t.resolve_preset(preset);
-            match set_process_cpu_set_ids(proc_entry.pid, &ids) {
-                Ok(n) => outcome.applied.push(format!("cpu_preset={} ({n} threads)", preset.label())),
-                Err(e) => outcome.errors.push(e.to_string()),
+        if let Some(preset) = rule.cpu_preset {
+            if let Some(ref h) = shared_handle {
+                let (ids, _logical, _mask) = topo.resolve_preset(preset);
+                match set_cpu_set_ids_on_handle(pid, h.0, &ids, tids) {
+                    Ok(n) => outcome.applied.push(format!("cpu_preset={} ({n} threads)", preset.label())),
+                    Err(e) => outcome.errors.push(e.to_string()),
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(mask) = rule.affinity_mask {
-            match set_process_affinity(proc_entry.pid, mask) {
-                Ok(()) => outcome.applied.push(format!("affinity=0x{mask:x}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                if unsafe { SetProcessAffinityMask(h.0, mask as usize) } != 0 {
+                    outcome.applied.push(format!("affinity=0x{mask:x}"));
+                } else {
+                    outcome.errors.push(format!("SetProcessAffinityMask failed for PID {pid} (0x{mask:x})"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(ref sets) = rule.cpu_sets {
-            match set_process_cpu_sets(proc_entry.pid, sets) {
-                Ok(n) => outcome.applied.push(format!("cpu_sets={sets:?} ({n} threads)")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let ids: Vec<u32> = if sets.is_empty() {
+                    Vec::new()
+                } else {
+                    topo.sets
+                        .iter()
+                        .filter(|s| sets.contains(&s.logical_index))
+                        .map(|s| s.id)
+                        .collect()
+                };
+                if !sets.is_empty() && ids.is_empty() {
+                    outcome.errors.push(format!("No matching CPU Set IDs for indices {sets:?}"));
+                } else {
+                    match set_cpu_set_ids_on_handle(pid, h.0, &ids, tids) {
+                        Ok(n) => outcome.applied.push(format!("cpu_sets={sets:?} ({n} threads)")),
+                        Err(e) => outcome.errors.push(e.to_string()),
+                    }
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(cap) = rule.cpu_cap_pct {
-            match apply_job_cpu_cap(proc_entry.pid, proc_entry.creation_time_100ns, cap) {
+            match apply_job_cpu_cap(pid, proc_entry.creation_time_100ns, cap) {
                 Ok(()) => outcome.applied.push(format!("cpu_cap={cap}%")),
                 Err(e) => outcome.errors.push(e.to_string()),
             }
@@ -1990,49 +2271,95 @@ mod imp {
         if let Some(ideal) = rule.ideal_processor {
             let mut allowed: Vec<u32> = if let Some(ref s) = rule.cpu_sets {
                 s.clone()
-            } else if let Some(preset) = rule.cpu_preset
-                && let Some(ref t) = topo
-            {
-                t.resolve_preset(preset).1
-            } else if let Some(ref t) = topo {
-                t.sets.iter().map(|s| s.logical_index).collect()
+            } else if let Some(preset) = rule.cpu_preset {
+                topo.resolve_preset(preset).1
             } else {
-                vec![ideal]
+                topo.sets.iter().map(|s| s.logical_index).collect()
             };
             if let Some(pos) = allowed.iter().position(|&c| c == ideal) {
                 allowed.rotate_left(pos);
             }
-            match set_process_ideal_processors_spread(proc_entry.pid, &allowed) {
+            match set_ideal_processors_spread_with_tids(pid, &allowed, tids) {
                 Ok(n) => outcome.applied.push(format!("ideal_spread ({n} threads)")),
                 Err(e) => outcome.errors.push(e.to_string()),
             }
         }
 
         if let Some(io) = rule.io_priority {
-            match set_process_io_priority(proc_entry.pid, io) {
-                Ok(()) => outcome.applied.push(format!("io_priority={io:?}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let val: u32 = io.to_win32();
+                let st = unsafe {
+                    NtSetInformationProcess(
+                        h.0,
+                        PROCESS_IO_PRIORITY,
+                        &val as *const u32 as *const c_void,
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if st == 0 {
+                    outcome.applied.push(format!("io_priority={io:?}"));
+                } else {
+                    outcome.errors.push(format!("NtSetInformationProcess(IO) failed for PID {pid} (0x{st:08x})"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(mem) = rule.memory_priority {
-            match set_process_memory_priority(proc_entry.pid, mem) {
-                Ok(()) => outcome.applied.push(format!("memory_priority={mem:?}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let info = MEMORY_PRIORITY_INFORMATION {
+                    MemoryPriority: mem.to_win32(),
+                };
+                if unsafe {
+                    SetProcessInformation(
+                        h.0,
+                        ProcessMemoryPriority,
+                        &info as *const _ as *const c_void,
+                        size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+                    )
+                } != 0
+                {
+                    outcome.applied.push(format!("memory_priority={mem:?}"));
+                } else {
+                    outcome.errors.push(format!("SetProcessInformation(Mem) failed for PID {pid} ({mem:?})"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(pg) = rule.page_priority {
-            match set_process_page_priority(proc_entry.pid, pg) {
-                Ok(()) => outcome.applied.push(format!("page_priority={pg}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let val = pg.clamp(1, 5);
+                let st = unsafe {
+                    NtSetInformationProcess(
+                        h.0,
+                        PROCESS_PAGE_PRIORITY,
+                        &val as *const u32 as *const c_void,
+                        size_of::<u32>() as u32,
+                    )
+                };
+                if st == 0 {
+                    outcome.applied.push(format!("page_priority={pg}"));
+                } else {
+                    outcome.errors.push(format!("NtSetInformationProcess(PagePriority) failed for PID {pid} (0x{st:08x})"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(gpu) = rule.gpu_priority {
-            match set_process_gpu_priority(proc_entry.pid, gpu) {
-                Ok(()) => outcome.applied.push(format!("gpu_priority={gpu:?}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let st = unsafe { D3DKMTSetProcessSchedulingPriorityClass(h.0, gpu.to_d3dkmt()) };
+                if st == 0 {
+                    outcome.applied.push(format!("gpu_priority={gpu:?}"));
+                } else {
+                    outcome.errors.push(format!("D3DKMTSetProcessSchedulingPriorityClass failed (0x{st:08x})"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
@@ -2050,16 +2377,60 @@ mod imp {
         }
 
         if let Some(pt) = rule.keep_precise_timers {
-            match set_process_ignore_timer_res(proc_entry.pid, pt) {
-                Ok(()) => outcome.applied.push(format!("keep_precise_timers={pt}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let state = PROCESS_POWER_THROTTLING_STATE {
+                    Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                    StateMask: if pt {
+                        0
+                    } else {
+                        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+                    },
+                };
+                if unsafe {
+                    SetProcessInformation(
+                        h.0,
+                        ProcessPowerThrottling,
+                        &state as *const _ as *const c_void,
+                        size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    )
+                } != 0
+                {
+                    outcome.applied.push(format!("keep_precise_timers={pt}"));
+                } else {
+                    outcome.errors.push(format!("SetProcessInformation(IgnoreTimerResolution) failed for PID {pid}"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
         if let Some(enable_eco) = rule.efficiency_mode {
-            match set_process_eco_mode(proc_entry.pid, enable_eco) {
-                Ok(()) => outcome.applied.push(format!("efficiency_mode={enable_eco}")),
-                Err(e) => outcome.errors.push(e.to_string()),
+            if let Some(ref h) = shared_handle {
+                let state = PROCESS_POWER_THROTTLING_STATE {
+                    Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask: if enable_eco {
+                        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                    } else {
+                        0
+                    },
+                };
+                if unsafe {
+                    SetProcessInformation(
+                        h.0,
+                        ProcessPowerThrottling,
+                        &state as *const _ as *const c_void,
+                        size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    )
+                } != 0
+                {
+                    outcome.applied.push(format!("efficiency_mode={enable_eco}"));
+                } else {
+                    outcome.errors.push(format!("SetProcessInformation(PowerThrottling) failed for PID {pid}"));
+                }
+            } else {
+                outcome.errors.push(format!("OpenProcess failed for PID {pid}"));
             }
         }
 
@@ -2311,6 +2682,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
     pub fn system_stats() -> SystemStats {
         SystemStats {
             logical_cpus: std::thread::available_parallelism()
@@ -2330,9 +2702,16 @@ mod imp {
     pub fn list_processes(_include_meta: bool) -> Vec<ProcessEntry> { Vec::new() }
     pub fn foreground_pid() -> Option<u32> { None }
     pub fn show_own_window(_title: &str) -> bool { false }
+    pub fn show_window_by_pid(_pid: u32, _title: &str) -> bool { false }
+    pub fn post_close_own_window(_title: &str) -> bool { false }
+    pub fn post_close_window_by_pid(_pid: u32, _title: &str) -> bool { false }
     pub fn idle_duration_secs() -> u64 { 0 }
     pub fn set_keep_awake(_system: bool, _display: bool) -> bool { false }
     pub fn get_process_priority(_pid: u32) -> Option<PriorityClass> { None }
+    pub fn get_process_io_priority(_pid: u32) -> Option<IoPriority> { None }
+    pub fn get_process_page_priority(_pid: u32) -> Option<u32> { None }
+    pub fn get_process_priority_boost_disabled(_pid: u32) -> Option<bool> { None }
+    pub fn verify_pid_identity(_pid: u32, _expected_creation_100ns: u64) -> bool { false }
     pub fn set_process_priority(_pid: u32, _priority: PriorityClass) -> Result<()> { bail!("not_windows") }
     pub fn set_process_affinity(_pid: u32, _mask: u64) -> Result<()> { bail!("not_windows") }
     pub fn set_process_eco_mode(_pid: u32, _enable_eco: bool) -> Result<()> { bail!("not_windows") }
@@ -2359,6 +2738,20 @@ mod imp {
     pub fn active_processor_group_count() -> u16 { 1 }
     pub fn apply_group_extender(_pid: u32, _ct: u64) -> Result<u32> { Ok(0) }
     pub fn process_creation_time(_pid: u32) -> Option<u64> { None }
+    pub fn query_exe_path(_pid: u32) -> Option<String> { None }
+    pub fn cached_topology() -> CpuTopology {
+        CpuTopology::detect()
+    }
+    pub fn snapshot_threads_by_pid() -> Option<HashMap<u32, Vec<u32>>> { Some(HashMap::new()) }
+    pub fn apply_rule_to_process_ctx(
+        proc_entry: &ProcessEntry,
+        rule: &Rule,
+        dry_run: bool,
+        _topo: &CpuTopology,
+        _thread_map: Option<&HashMap<u32, Vec<u32>>>,
+    ) -> ApplyOutcome {
+        apply_rule_to_process(proc_entry, rule, dry_run)
+    }
     pub fn apply_rule_to_process(proc_entry: &ProcessEntry, rule: &Rule, _dry_run: bool) -> ApplyOutcome {
         ApplyOutcome {
             pid: proc_entry.pid,
@@ -2372,16 +2765,19 @@ mod imp {
 }
 
 pub use imp::{
-    active_processor_group_count, apply_group_extender, apply_rule_to_process,
-    detect_session_state, foreground_pid, get_process_priority, idle_duration_secs, is_elevated,
-    list_processes, memory_status, open_file_location, pick_open_file, process_exe_path,
-    prune_job_handles, query_per_core_perf, query_process_command_line, relaunch_elevated,
-    restart_process, run_memory_clean, process_creation_time,
-    set_app_gpu_preference, set_keep_awake, set_process_affinity, set_process_cpu_set_ids,
-    set_process_eco_mode, set_process_ignore_timer_res, set_process_io_priority,
-    set_process_memory_priority, set_process_page_priority, set_process_priority,
-    set_process_priority_boost_disabled, show_own_window, standby_memory_info, system_stats,
+    active_processor_group_count, apply_group_extender,
+    apply_rule_to_process_ctx, cached_topology, detect_session_state, foreground_pid,
+    get_process_io_priority, get_process_page_priority, get_process_priority,
+    get_process_priority_boost_disabled, idle_duration_secs, is_elevated, list_processes, memory_status,
+    open_file_location, pick_open_file, post_close_own_window, post_close_window_by_pid, process_creation_time, process_exe_path,
+    prune_job_handles, query_exe_path, query_per_core_perf, query_process_command_line,
+    relaunch_elevated, restart_process, run_memory_clean, set_app_gpu_preference, set_keep_awake,
+    set_process_affinity, set_process_cpu_set_ids, set_process_eco_mode,
+    set_process_ignore_timer_res, set_process_io_priority, set_process_memory_priority,
+    set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
+    show_own_window, show_window_by_pid, snapshot_threads_by_pid, standby_memory_info, system_stats,
     terminate_process_tree, terminate_process_verified, timer_resolution_ms, trim_working_set,
+    verify_pid_identity,
 };
 #[cfg(windows)]
 pub(crate) use imp::{

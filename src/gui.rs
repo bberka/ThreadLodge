@@ -1,14 +1,20 @@
 use crate::autostart;
 use crate::config::{
-    BackupEntry, Config, CpuPreset, DaemonSettings, GameBoostMode, GpuPreference, GpuPriority,
-    ImportSource, IoPriority, MemoryPriority, PresetKind, PriorityClass, Rule, StartPage,
-    UpdateSpeed, apply_preset, config_path, default_process_lasso_path,
+    AppAction, BackupEntry, Config, CpuPreset, DaemonSettings, GameBoostMode, GpuPreference,
+    GpuPriority, HotkeyBinding, ImportSource, IoPriority, MemoryPriority, PresetKind,
+    PriorityClass, Rule, StartPage, TrayBgStyle, TrayColorMode, TrayIconMode, TrayMetric,
+    UpdateSpeed, apply_preset, config_path, config_revision, default_process_lasso_path,
     default_threadpilot_rules_path, delete_backup, export_backup, import_rules,
     import_rules_from_str, list_backups, load_config, make_rule_id, normalize_proc_name,
-    parse_cpu_sets, restore_backup, save_config,
+    parse_cpu_sets, restore_backup, save_config_if_revision, update_config,
 };
 use crate::engine::apply_pass;
-use crate::hotkeys::{HotkeyAction, HotkeyManager};
+use crate::hotkeys::HotkeyManager;
+use crate::ipc::{
+    IpcRequest, IpcResponse, IpcServer, LiveStatusPayload, SingleInstanceGuard,
+    acquire_single_instance, send_request,
+};
+use crate::tray_render::{metric_value, render_signature, render_tray_rgba, render_unavailable_rgba};
 use crate::power::{
     PowerPlan, activate_anti_stutter_plan, list_power_plans, restore_anti_stutter_plan,
     set_active_plan,
@@ -47,42 +53,42 @@ use tray_icon::{
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 // Windows 11 Fluent Dark Palette
-const BG_APP: Color32 = Color32::from_rgb(0x19, 0x19, 0x19);
+pub(crate) const BG_APP: Color32 = Color32::from_rgb(0x19, 0x19, 0x19);
 const BG_RAIL: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
-const BG_CARD: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
-const BG_INPUT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
-const BG_BTN: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
-const BG_HOVER: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
-const BG_POPUP: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x35, 0x35, 0x35);
-const BORDER_INPUT: Color32 = Color32::from_rgb(0x42, 0x42, 0x42);
-const ROW_DIVIDER: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2C);
-const ROW_ALT: Color32 = Color32::from_rgb(0x25, 0x25, 0x25);
-const ROW_HOVER: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA6, 0xA6, 0xA6);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x78, 0x78, 0x78);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(0x60, 0xCD, 0xFF);
-const ACCENT_BTN: Color32 = Color32::from_rgb(0x00, 0x78, 0xD4);
-const ACCENT_BTN_HOVER: Color32 = Color32::from_rgb(0x18, 0x86, 0xDC);
-const STATUS_GREEN: Color32 = Color32::from_rgb(0x6C, 0xCB, 0x5F);
-const STATUS_AMBER: Color32 = Color32::from_rgb(0xFC, 0xE1, 0x00);
-const STATUS_RED: Color32 = Color32::from_rgb(0xFF, 0x7B, 0x72);
+pub(crate) const BG_CARD: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+pub(crate) const BG_INPUT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
+pub(crate) const BG_BTN: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
+pub(crate) const BG_HOVER: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
+pub(crate) const BG_POPUP: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2A);
+pub(crate) const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x35, 0x35, 0x35);
+pub(crate) const BORDER_INPUT: Color32 = Color32::from_rgb(0x42, 0x42, 0x42);
+pub(crate) const ROW_DIVIDER: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2C);
+pub(crate) const ROW_ALT: Color32 = Color32::from_rgb(0x25, 0x25, 0x25);
+pub(crate) const ROW_HOVER: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
+pub(crate) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA6, 0xA6, 0xA6);
+pub(crate) const TEXT_MUTED: Color32 = Color32::from_rgb(0x78, 0x78, 0x78);
+pub(crate) const ACCENT_BLUE: Color32 = Color32::from_rgb(0x60, 0xCD, 0xFF);
+pub(crate) const ACCENT_BTN: Color32 = Color32::from_rgb(0x00, 0x78, 0xD4);
+pub(crate) const ACCENT_BTN_HOVER: Color32 = Color32::from_rgb(0x18, 0x86, 0xDC);
+pub(crate) const STATUS_GREEN: Color32 = Color32::from_rgb(0x6C, 0xCB, 0x5F);
+pub(crate) const STATUS_AMBER: Color32 = Color32::from_rgb(0xFC, 0xE1, 0x00);
+pub(crate) const STATUS_RED: Color32 = Color32::from_rgb(0xFF, 0x7B, 0x72);
 const GRAPH_MEM: Color32 = Color32::from_rgb(0xB1, 0x80, 0xD7);
 
 const HISTORY_LEN: usize = 60;
-const SCROLL_GUTTER: f32 = 16.0;
-const INPUT_H: f32 = 32.0;
+pub(crate) const SCROLL_GUTTER: f32 = 16.0;
+pub(crate) const INPUT_H: f32 = 32.0;
 
-fn font_semibold(size: f32) -> FontId {
+pub(crate) fn font_semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
-fn font_bold(size: f32) -> FontId {
+pub(crate) fn font_bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
-fn font_regular(size: f32) -> FontId {
+pub(crate) fn font_regular(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
@@ -137,7 +143,7 @@ enum BackupSort {
 }
 
 #[derive(Clone, Copy)]
-enum MenuIcon {
+pub(crate) enum MenuIcon {
     Plus,
     Trim,
     Priority,
@@ -384,9 +390,29 @@ struct ThreadLodgeApp {
     elevation_dialog: Option<ElevationDialog>,
     hotkeys: Option<HotkeyManager>,
     hotkeys_failed: bool,
+    hotkeys_dirty: bool,
+    hotkey_draft_combo: String,
+    hotkey_draft_action: AppAction,
+    config_load_error: Option<String>,
+    last_config_rev: Option<(u64, u128)>,
+    ipc_server: Option<IpcServer>,
+    ipc_live_status: Arc<Mutex<LiveStatusPayload>>,
+    ipc_quit_flag: Arc<AtomicBool>,
+    ui_child: bool,
+    handover_to_tray: bool,
+    _single_instance: Option<SingleInstanceGuard>,
+    tray_sig: u64,
+    tray_cpu_hist: VecDeque<f32>,
+    last_tray_update: Instant,
+    tray_preview_tex: Option<egui::TextureHandle>,
+    tray_preview_sig: u64,
+    usage_cache_rev: Option<(u64, u128)>,
+    usage_cache: Option<(crate::telemetry::TelemetryStatus, crate::telemetry::UsageSummary)>,
     bg_tx: mpsc::Sender<BgResult>,
     bg_rx: Receiver<BgResult>,
     bg_busy: bool,
+    apply_busy: bool,
+    apply_busy_flag: Arc<AtomicBool>,
     is_admin: bool,
     tray: Option<TrayHandle>,
     extra: crate::gui_extra::ExtraUiState,
@@ -866,13 +892,19 @@ fn draw_sort_triangle(painter: &egui::Painter, c: Pos2, desc: bool, color: Color
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn draw_chevron_right(painter: &egui::Painter, c: Pos2, color: Color32) {
+pub(crate) fn draw_chevron_right(painter: &egui::Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.4_f32, color);
     painter.line_segment([pos2(c.x - 2.0, c.y - 3.5), pos2(c.x + 2.0, c.y)], s);
     painter.line_segment([pos2(c.x + 2.0, c.y), pos2(c.x - 2.0, c.y + 3.5)], s);
 }
 
-fn draw_check(painter: &egui::Painter, c: Pos2, color: Color32) {
+pub(crate) fn draw_chevron_down(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.4_f32, color);
+    painter.line_segment([pos2(c.x - 3.5, c.y - 2.0), pos2(c.x, c.y + 2.0)], s);
+    painter.line_segment([pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 2.0)], s);
+}
+
+pub(crate) fn draw_check(painter: &egui::Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.9_f32, color);
     painter.line_segment([pos2(c.x - 4.8, c.y + 0.3), pos2(c.x - 1.2, c.y + 4.0)], s);
     painter.line_segment([pos2(c.x - 1.2, c.y + 4.0), pos2(c.x + 5.0, c.y - 3.8)], s);
@@ -884,15 +916,105 @@ fn draw_dots_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
     }
 }
 
-fn draw_close_x(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+pub(crate) fn draw_close_x(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
     let s = Stroke::new(1.4_f32, color);
     painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], s);
     painter.line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], s);
 }
 
-fn status_dot(ui: &mut egui::Ui, color: Color32) {
+pub(crate) fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+/// Subtle Fluent rounded pill badge matching ThreadLodge's dark palette.
+pub(crate) fn fluent_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0x22);
+    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0x55);
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).font(font_semibold(10.8)).color(color));
+        });
+}
+
+/// Windows 11 segmented pill switcher matching INPUT_H.
+pub(crate) fn fluent_segmented<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    current: &mut T,
+    options: &[(&str, T)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (lbl, val) in options {
+                    let active = *current == *val;
+                    let font = if active { font_semibold(12.5) } else { font_regular(12.5) };
+                    let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                    let galley = ui.painter().layout_no_wrap((*lbl).to_string(), font, fg);
+                    let size = Vec2::new(galley.size().x + 20.0, INPUT_H - 6.0);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    if active {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), BG_HOVER);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0_f32, Color32::from_rgb(0x4E, 0x4E, 0x4E)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().line_segment(
+                            [pos2(rect.left() + 8.0, rect.bottom() - 1.0), pos2(rect.right() - 8.0, rect.bottom() - 1.0)],
+                            Stroke::new(2.0_f32, ACCENT_BLUE),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(0x26, 0x26, 0x26));
+                    }
+                    ui.painter().galley(
+                        pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0 - if active { 1.0 } else { 0.0 }),
+                        galley,
+                        if !active && resp.hovered() { TEXT_PRIMARY } else { fg },
+                    );
+                    let label_owned = (*lbl).to_string();
+                    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label_owned.clone()));
+                    paint_focus_ring(ui, rect, 4, &resp);
+                    if (resp.clicked() || activate_by_keyboard(ui, &resp)) && !active {
+                        *current = *val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+pub(crate) fn close_any_menu(ui: &mut egui::Ui) {
+    let active_key = egui::Id::new("tl_active_submenu");
+    ui.ctx().data_mut(|d| d.remove::<egui::Id>(active_key));
+    ui.memory_mut(|m| m.close_popup());
+    ui.close_menu();
+}
+
+/// Paints a Fluent zebra-striped table row background + hover highlight + bottom divider.
+pub(crate) fn paint_table_row(ui: &egui::Ui, row_rect: Rect, hovered: bool, idx: usize) {
+    if hovered {
+        ui.painter().rect_filled(row_rect, CornerRadius::same(4), ROW_HOVER);
+    } else if idx % 2 == 1 {
+        ui.painter().rect_filled(row_rect, CornerRadius::same(0), ROW_ALT);
+    }
+    ui.painter().line_segment(
+        [pos2(row_rect.left(), row_rect.bottom()), pos2(row_rect.right(), row_rect.bottom())],
+        Stroke::new(1.0_f32, ROW_DIVIDER),
+    );
 }
 
 // --- Fluent UI Primitives ---
@@ -921,6 +1043,22 @@ pub(crate) fn fluent_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui
         });
 }
 
+fn paint_focus_ring(ui: &egui::Ui, rect: Rect, rounding: u8, resp: &egui::Response) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(rounding.saturating_add(1)),
+            Stroke::new(1.5_f32, ACCENT_BLUE),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+fn activate_by_keyboard(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    resp.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
+}
+
 pub(crate) fn primary_btn(ui: &mut egui::Ui, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_semibold(13.0), Color32::WHITE);
     let size = Vec2::new(galley.size().x + 28.0, INPUT_H);
@@ -933,12 +1071,16 @@ pub(crate) fn primary_btn(ui: &mut egui::Ui, label: &str) -> bool {
         ACCENT_BTN
     };
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    paint_focus_ring(ui, rect, 5, &resp);
     ui.painter().galley(
         pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
         galley,
         Color32::WHITE,
     );
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    let hit = resp.on_hover_cursor(CursorIcon::PointingHand);
+    hit.clicked() || activate_by_keyboard(ui, &hit)
 }
 
 pub(crate) fn secondary_btn(ui: &mut egui::Ui, label: &str) -> bool {
@@ -952,12 +1094,16 @@ pub(crate) fn secondary_btn(ui: &mut egui::Ui, label: &str) -> bool {
     };
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
     ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    paint_focus_ring(ui, rect, 5, &resp);
     ui.painter().galley(
         pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
         galley,
         TEXT_PRIMARY,
     );
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    let hit = resp.on_hover_cursor(CursorIcon::PointingHand);
+    hit.clicked() || activate_by_keyboard(ui, &hit)
 }
 
 fn secondary_btn_tip(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
@@ -971,12 +1117,16 @@ fn secondary_btn_tip(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
     };
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
     ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    paint_focus_ring(ui, rect, 5, &resp);
     ui.painter().galley(
         pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
         galley,
         TEXT_PRIMARY,
     );
-    resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    let hit = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+    hit.clicked() || activate_by_keyboard(ui, &hit)
 }
 
 pub(crate) fn danger_btn(ui: &mut egui::Ui, label: &str) -> bool {
@@ -991,12 +1141,16 @@ pub(crate) fn danger_btn(ui: &mut egui::Ui, label: &str) -> bool {
     };
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
     ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    paint_focus_ring(ui, rect, 5, &resp);
     ui.painter().galley(
         pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
         galley,
         col,
     );
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    let hit = resp.on_hover_cursor(CursorIcon::PointingHand);
+    hit.clicked() || activate_by_keyboard(ui, &hit)
 }
 
 /// Crisp Windows 11 checkbox (20x20 box + pointer cursor on box and label).
@@ -1008,10 +1162,13 @@ fn fluent_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
     let total_w = 20.0 + if label.is_empty() { 0.0 } else { 10.0 + galley.size().x };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    if resp.clicked() {
+    if resp.clicked() || activate_by_keyboard(ui, &resp) {
         *checked = !*checked;
         changed = true;
     }
+    let state = *checked;
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, label_owned.clone()));
     let box_rect = Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), Vec2::new(20.0, 20.0));
     if *checked {
         let bg = if resp.hovered() { ACCENT_BTN_HOVER } else { ACCENT_BTN };
@@ -1032,6 +1189,7 @@ fn fluent_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
             egui::StrokeKind::Inside,
         );
     }
+    paint_focus_ring(ui, box_rect, 4, &resp);
     if !label.is_empty() {
         ui.painter().galley(
             pos2(box_rect.right() + 10.0, rect.center().y - galley.size().y / 2.0),
@@ -1051,6 +1209,8 @@ fn fluent_radio<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, labe
     let total_w = 18.0 + 10.0 + galley.size().x;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label_owned.clone()));
     let c = pos2(rect.left() + 9.0, rect.center().y);
     if selected {
         let bg = if resp.hovered() { ACCENT_BTN_HOVER } else { ACCENT_BTN };
@@ -1066,12 +1226,15 @@ fn fluent_radio<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, labe
         ui.painter().circle_filled(c, 9.0, bg);
         ui.painter().circle_stroke(c, 9.0, Stroke::new(1.3_f32, border));
     }
+    if resp.has_focus() {
+        ui.painter().circle_stroke(c, 11.0, Stroke::new(1.5_f32, ACCENT_BLUE));
+    }
     ui.painter().galley(
         pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0),
         galley,
         TEXT_PRIMARY,
     );
-    if resp.clicked() && !selected {
+    if (resp.clicked() || activate_by_keyboard(ui, &resp)) && !selected {
         *current = value;
         true
     } else {
@@ -1080,17 +1243,20 @@ fn fluent_radio<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, labe
 }
 
 /// Crisp Windows 11 pill toggle switch.
-fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
+pub(crate) fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let size = Vec2::new(38.0, 20.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        if resp.clicked() {
+        if resp.clicked() || activate_by_keyboard(ui, &resp) {
             *on = !*on;
             changed = true;
         }
+        let state = *on;
+        let a11y_label = if label.is_empty() { "Toggle".to_string() } else { label.to_string() };
+        resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, a11y_label.clone()));
         let bg = if *on {
             if resp.hovered() { ACCENT_BTN_HOVER } else { ACCENT_BTN }
         } else if resp.hovered() {
@@ -1101,6 +1267,7 @@ fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
         let border = if *on { ACCENT_BTN } else { Color32::from_rgb(0x66, 0x66, 0x66) };
         ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
         ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+        paint_focus_ring(ui, rect, 10, &resp);
         let thumb_x = if *on { rect.right() - 10.0 } else { rect.left() + 10.0 };
         let thumb_col = if *on { Color32::WHITE } else { TEXT_SECONDARY };
         ui.painter().circle_filled(pos2(thumb_x, rect.center().y), 6.5, thumb_col);
@@ -1118,7 +1285,7 @@ fn fluent_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     changed
 }
 
-fn fluent_text_input(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f32) -> egui::Response {
+pub(crate) fn fluent_text_input(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f32) -> egui::Response {
     let mut inner_resp: Option<egui::Response> = None;
     egui::Frame::new()
         .fill(BG_INPUT)
@@ -1240,12 +1407,17 @@ fn chip_list_editor(
 
 // --- Rich Context & 3-Dot Menu Helpers (icons, checkboxes, submenus) ---
 
-fn menu_item_icon(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, danger: bool) -> bool {
+pub(crate) fn menu_item_icon(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, danger: bool) -> bool {
     let color = if danger { STATUS_RED } else { TEXT_PRIMARY };
     let icon_col = if danger { STATUS_RED } else { TEXT_SECONDARY };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), color);
     let w = ui.available_width().max(galley.size().x + 44.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let in_sub = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("tl_in_submenu")).unwrap_or(false));
+    if resp.hovered() && !in_sub {
+        let active_key = egui::Id::new("tl_active_submenu");
+        ui.ctx().data_mut(|d| d.remove::<egui::Id>(active_key));
+    }
     if resp.hovered() {
         let bg = if danger {
             Color32::from_rgba_unmultiplied(0xFF, 0x7B, 0x72, 0x24)
@@ -1262,13 +1434,20 @@ fn menu_item_icon(ui: &mut egui::Ui, icon: Option<MenuIcon>, label: &str, danger
         galley,
         color,
     );
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn menu_checkbox(ui: &mut egui::Ui, checked: bool, label: &str) -> bool {
+pub(crate) fn menu_checkbox(ui: &mut egui::Ui, checked: bool, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
     let w = ui.available_width().max(galley.size().x + 44.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let in_sub = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("tl_in_submenu")).unwrap_or(false));
+    if resp.hovered() && !in_sub {
+        let active_key = egui::Id::new("tl_active_submenu");
+        ui.ctx().data_mut(|d| d.remove::<egui::Id>(active_key));
+    }
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(5), BG_HOVER);
     }
@@ -1284,20 +1463,24 @@ fn menu_checkbox(ui: &mut egui::Ui, checked: bool, label: &str) -> bool {
         galley,
         TEXT_PRIMARY,
     );
+    let label_owned = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label_owned.clone()));
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn menu_submenu(
+pub(crate) fn menu_submenu(
     ui: &mut egui::Ui,
     icon: MenuIcon,
     label: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    let active_key = egui::Id::new("tl_active_submenu");
     let menu_id = ui.make_persistent_id(("sub", label));
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_regular(13.0), TEXT_PRIMARY);
     let w = ui.available_width().max(galley.size().x + 62.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-    let is_open = ui.memory(|m| m.is_popup_open(menu_id));
+    let active_sub = ui.ctx().data(|d| d.get_temp::<egui::Id>(active_key));
+    let is_open = active_sub == Some(menu_id);
     if resp.hovered() || is_open {
         ui.painter().rect_filled(rect, CornerRadius::same(5), BG_HOVER);
     }
@@ -1312,16 +1495,25 @@ fn menu_submenu(
 
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() || resp.hovered() {
-        ui.memory_mut(|m| m.open_popup(menu_id));
+        ui.ctx().data_mut(|d| d.insert_temp(active_key, menu_id));
     }
-    // Render submenu cleanly to the right of the trigger row.
-    egui::Area::new(menu_id)
+    if !is_open && !(resp.clicked() || resp.hovered()) {
+        return;
+    }
+
+    // Render submenu cleanly to the right (or flip left near viewport edge).
+    let screen = ui.ctx().screen_rect();
+    let est_w = 195.0_f32;
+    let sub_x = if rect.right() + 4.0 + est_w > screen.right() - 8.0 {
+        (rect.left() - est_w - 4.0).max(screen.left() + 8.0)
+    } else {
+        rect.right() + 4.0
+    };
+    let sub_y = (rect.top() - 4.0).clamp(screen.top() + 8.0, (screen.bottom() - 180.0).max(screen.top() + 8.0));
+    let area_resp = egui::Area::new(menu_id)
         .order(egui::Order::Tooltip)
-        .fixed_pos(pos2(rect.right() + 4.0, rect.top() - 4.0))
+        .fixed_pos(pos2(sub_x, sub_y))
         .show(ui.ctx(), |ui| {
-            if !ui.memory(|m| m.is_popup_open(menu_id)) {
-                return;
-            }
             egui::Frame::new()
                 .fill(BG_POPUP)
                 .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
@@ -1329,19 +1521,26 @@ fn menu_submenu(
                 .shadow(ui.visuals().popup_shadow)
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.set_min_width(165.0);
+                    ui.set_min_width(172.0);
+                    let in_key = egui::Id::new("tl_in_submenu");
+                    ui.ctx().data_mut(|d| d.insert_temp(in_key, true));
                     add_contents(ui);
+                    ui.ctx().data_mut(|d| d.insert_temp(in_key, false));
                 });
-            if ui.input(|i| i.pointer.any_click())
-                && !ui.rect_contains_pointer(ui.min_rect())
-                && !resp.hovered()
-            {
-                ui.memory_mut(|m| m.close_popup());
+        });
+
+    let pointer_in_sub = ui.ctx().pointer_interact_pos().is_some_and(|p| area_resp.response.rect.expand(8.0).contains(p));
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if esc || (ui.input(|i| i.pointer.any_click()) && !pointer_in_sub && !resp.hovered()) {
+        ui.ctx().data_mut(|d| {
+            if d.get_temp::<egui::Id>(active_key) == Some(menu_id) {
+                d.remove::<egui::Id>(active_key);
             }
         });
+    }
 }
 
-fn three_dot_menu(
+pub(crate) fn three_dot_menu(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     add_items: impl FnOnce(&mut egui::Ui),
@@ -1354,6 +1553,8 @@ fn three_dot_menu(
     }
     let dot_col = if resp.hovered() || is_open { TEXT_PRIMARY } else { TEXT_SECONDARY };
     draw_dots_icon(ui.painter(), rect.center(), dot_col);
+    paint_focus_ring(ui, rect, 5, &resp);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More actions".to_string()));
     let resp = resp
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("More actions");
@@ -1372,7 +1573,7 @@ fn three_dot_menu(
     );
 }
 
-fn cell(
+pub(crate) fn cell(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
@@ -1394,7 +1595,7 @@ fn cell(
     });
 }
 
-fn sort_header_cell(
+pub(crate) fn sort_header_cell(
     ui: &mut egui::Ui,
     width: f32,
     label: &str,
@@ -1419,7 +1620,44 @@ fn sort_header_cell(
     if active {
         draw_sort_triangle(ui.painter(), pos2(text_x + galley.size().x + 7.0, rect.center().y), desc, ACCENT_BLUE);
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    paint_focus_ring(ui, rect, 4, &resp);
+    let label_owned = label.trim().to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    let hit = resp.on_hover_cursor(CursorIcon::PointingHand);
+    hit.clicked() || activate_by_keyboard(ui, &hit)
+}
+
+pub(crate) fn sort_header_cell_tip(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    active: bool,
+    desc: bool,
+    align_right: bool,
+    tip: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), ROW_HOVER);
+    }
+    let color = if active { ACCENT_BLUE } else { TEXT_SECONDARY };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_semibold(12.0), color);
+    let arrow_space = if active { 12.0 } else { 0.0 };
+    let text_x = if align_right {
+        rect.right() - 10.0 - arrow_space - galley.size().x
+    } else {
+        rect.left() + 8.0
+    };
+    let text_y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(text_x, text_y), galley.clone(), color);
+    if active {
+        draw_sort_triangle(ui.painter(), pos2(text_x + galley.size().x + 7.0, rect.center().y), desc, ACCENT_BLUE);
+    }
+    paint_focus_ring(ui, rect, 4, &resp);
+    let label_owned = label.trim().to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    let hit = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+    hit.clicked() || activate_by_keyboard(ui, &hit)
 }
 
 fn draw_sparkline(
@@ -1478,25 +1716,39 @@ fn draw_sparkline(
     painter.add(Shape::line(points, Stroke::new(1.8_f32, line_color)));
 }
 
-fn fluent_modal(
+/// Normalizes modal dimensions safely so `clamp` never panics even when `desired_*`
+/// is smaller than the default minimum or the viewport is tiny.
+pub(crate) fn normalize_modal_bounds(screen_w: f32, screen_h: f32, desired_w: f32, desired_h: f32) -> (f32, f32) {
+    let avail_w = (screen_w - 48.0).max(160.0);
+    let avail_h = (screen_h - 64.0).max(120.0);
+    let target_w = desired_w.max(160.0);
+    let target_h = desired_h.max(120.0);
+    let min_w = target_w.min(320.0).min(avail_w);
+    let min_h = target_h.min(220.0).min(avail_h);
+    let max_w = avail_w.clamp(min_w, target_w.max(min_w));
+    let max_h = avail_h.clamp(min_h, target_h.max(min_h));
+    (max_w, max_h)
+}
+
+pub(crate) fn fluent_modal_layer(
     ctx: &egui::Context,
     id: &str,
     title: &str,
     desired_w: f32,
     desired_h: f32,
+    order: egui::Order,
     body: impl FnOnce(&mut egui::Ui, f32),
     footer: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let screen = ctx.screen_rect();
-    let max_w = (screen.width() - 48.0).clamp(320.0, desired_w);
-    let max_h = (screen.height() - 64.0).clamp(220.0, desired_h);
-    let inner_w = (max_w - 32.0).max(260.0);
-    let body_max_h = (max_h - 116.0).max(100.0);
+    let (max_w, max_h) = normalize_modal_bounds(screen.width(), screen.height(), desired_w, desired_h);
+    let inner_w = (max_w - 32.0).max(140.0);
+    let body_max_h = (max_h - 116.0).max(60.0);
     let mut closed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     // Full-screen translucent dim backdrop blocking stray clicks behind the modal.
     egui::Area::new(egui::Id::new(format!("{id}_backdrop")))
-        .order(egui::Order::Foreground)
+        .order(order)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -1505,18 +1757,18 @@ fn fluent_modal(
         });
 
     egui::Area::new(egui::Id::new(format!("{id}_card")))
-        .order(egui::Order::Foreground)
+        .order(order)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
                 .corner_radius(CornerRadius::same(10))
                 .shadow(egui::Shadow {
                     offset: [0, 8],
                     blur: 24,
                     spread: 0,
-                    color: Color32::from_black_alpha(160),
+                    color: Color32::from_black_alpha(170),
                 })
                 .inner_margin(Margin::symmetric(16, 14))
                 .show(ui, |ui| {
@@ -1533,7 +1785,10 @@ fn fluent_modal(
                             }
                             let col = if x_resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
                             draw_close_x(ui.painter(), x_rect.center(), 5.0, col);
-                            if x_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close (Esc)").clicked() {
+                            paint_focus_ring(ui, x_rect, 4, &x_resp);
+                            x_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close dialog".to_string()));
+                            let x_hit = x_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close (Esc)");
+                            if x_hit.clicked() || activate_by_keyboard(ui, &x_hit) {
                                 closed = true;
                             }
                         });
@@ -1567,7 +1822,19 @@ fn fluent_modal(
     !closed
 }
 
-fn modal_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn fluent_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    desired_w: f32,
+    desired_h: f32,
+    body: impl FnOnce(&mut egui::Ui, f32),
+    footer: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    fluent_modal_layer(ctx, id, title, desired_w, desired_h, egui::Order::Foreground, body, footer)
+}
+
+pub(crate) fn modal_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.label(RichText::new(label).font(font_regular(12.0)).color(TEXT_SECONDARY));
     add(ui);
     ui.add_space(4.0);
@@ -1613,6 +1880,7 @@ pub(crate) enum BgResult {
     AntiStutterActivated(Result<(Option<String>, PowerPlan), String>),
     AntiStutterRestored(Result<Option<String>, String>),
     ImportFilePicked(Option<String>),
+    ApplyDone(crate::engine::ApplyReport, u128),
     InspectDone(crate::inspector::ProcessInspection),
     HandlesDone(Result<Vec<crate::handles::HandleMatch>, String>),
     UpdateCheckDone(Result<crate::updater::UpdateInfo, String>),
@@ -1624,7 +1892,7 @@ pub(crate) enum BgResult {
     ActionMsg(String, &'static str), // (status_msg, refresh_kind: ""|"net"|"svc"|"pci"|"ifeo")
 }
 
-enum ProcAction {
+pub(crate) enum ProcAction {
     AddRule(String),
     Inspect(u32, u64, Option<String>),
     Trim(u32, String),
@@ -1642,7 +1910,7 @@ enum ProcAction {
     CopyText(String),
 }
 
-fn render_process_menu(
+pub(crate) fn render_process_menu(
     ui: &mut egui::Ui,
     pid: u32,
     creation_time_100ns: u64,
@@ -1789,8 +2057,18 @@ fn render_process_menu(
 }
 
 impl ThreadLodgeApp {
-    fn new(start_guard: bool, start_minimized: bool, ctx: &egui::Context) -> Self {
-        let cfg = load_config().unwrap_or_default();
+    fn new(
+        start_guard: bool,
+        start_minimized: bool,
+        ui_child: bool,
+        single_instance: Option<SingleInstanceGuard>,
+        ctx: &egui::Context,
+    ) -> Self {
+        let (cfg, config_load_error) = match load_config() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e.to_string())),
+        };
+        let last_config_rev = config_revision();
         let mut rt = RuntimeEngine::default();
         let procs = rt.snapshot_with_cpu();
         let backups = list_backups().unwrap_or_default();
@@ -1799,9 +2077,16 @@ impl ThreadLodgeApp {
         let startup_entries = list_startup_entries();
         let is_admin = is_elevated();
         let (bg_tx, bg_rx) = mpsc::channel();
-        let (hotkeys, hotkeys_failed, init_status) = if cfg.settings.hotkeys_enabled {
+        let (hotkeys, hotkeys_failed, init_status) = if ui_child {
+            (None, false, "Connected to background tray host".into())
+        } else if let Some(ref err) = config_load_error {
+            (None, false, format!("Config load error (saves blocked): {err}"))
+        } else if cfg.settings.hotkeys_enabled {
             let ctx_hk = ctx.clone();
-            let hk = HotkeyManager::start(move || ctx_hk.request_repaint());
+            let hk = HotkeyManager::start_with_bindings(
+                cfg.settings.hotkeys.bindings.clone(),
+                move || ctx_hk.request_repaint(),
+            );
             let summary = hk.status.summary();
             if hk.status.any_ok() {
                 (Some(hk), false, summary)
@@ -1811,10 +2096,40 @@ impl ThreadLodgeApp {
         } else {
             (None, false, "Ready — zero WMI".into())
         };
+        let ipc_live_status = Arc::new(Mutex::new(LiveStatusPayload {
+            version: env!("CARGO_PKG_VERSION").into(),
+            pid: std::process::id(),
+            guard_enabled: start_guard,
+            probalance_enabled: cfg.probalance.enabled,
+            game_mode_active: cfg.game_mode.manual_active,
+            keep_awake: cfg.settings.keep_awake,
+            hotkeys_enabled: cfg.settings.hotkeys_enabled,
+            cpu_pct: 0.0,
+            ram_pct: memory_status().load_pct,
+            restrained_count: 0,
+            rules_count: cfg.rules.len(),
+            tray_mode: cfg.settings.tray_icon.mode,
+            tray_metric: cfg.settings.tray_icon.metric,
+        }));
+        let ipc_quit_flag = Arc::new(AtomicBool::new(false));
+        let ipc_server = if ui_child {
+            None
+        } else {
+            let ctx_ipc = ctx.clone();
+            Some(IpcServer::start(
+                Arc::clone(&ipc_live_status),
+                Arc::clone(&ipc_quit_flag),
+                move || ctx_ipc.request_repaint(),
+            ))
+        };
         let autostart_on = autostart::status().enabled;
         let admin_autostart_on = autostart::admin_status().enabled;
         let registered = autostart::is_registered();
-        let tray = build_tray(start_guard, &cfg, ctx);
+        let tray = if ui_child {
+            None
+        } else {
+            build_tray(start_guard, &cfg, ctx)
+        };
         let initial_tab = match cfg.settings.default_start_page {
             StartPage::Performance => Tab::Performance,
             StartPage::Processes => Tab::Processes,
@@ -1919,15 +2234,6 @@ impl ThreadLodgeApp {
                 ctx,
             );
         }
-        let mut extra = crate::gui_extra::ExtraUiState::default();
-        if cfg.settings.check_updates_on_startup {
-            crate::gui_extra::spawn_update_check(
-                cfg.settings.include_prerelease_updates,
-                &mut extra,
-                bg_tx.clone(),
-                ctx,
-            );
-        }
         Self {
             tab: initial_tab,
             cfg,
@@ -1993,9 +2299,29 @@ impl ThreadLodgeApp {
             elevation_dialog: None,
             hotkeys,
             hotkeys_failed,
+            hotkeys_dirty: false,
+            hotkey_draft_combo: "Ctrl+Alt+T".into(),
+            hotkey_draft_action: AppAction::TrimNow,
+            config_load_error,
+            last_config_rev,
+            ipc_server,
+            ipc_live_status,
+            ipc_quit_flag,
+            ui_child,
+            handover_to_tray: false,
+            _single_instance: single_instance,
+            tray_sig: 0,
+            tray_cpu_hist: VecDeque::with_capacity(32),
+            last_tray_update: Instant::now() - Duration::from_secs(10),
+            tray_preview_tex: None,
+            tray_preview_sig: 0,
+            usage_cache_rev: None,
+            usage_cache: None,
             bg_tx,
             bg_rx,
             bg_busy: false,
+            apply_busy: false,
+            apply_busy_flag: Arc::new(AtomicBool::new(false)),
             is_admin,
             tray,
             extra,
@@ -2031,17 +2357,51 @@ impl ThreadLodgeApp {
         }
     }
 
+    fn reload_from_disk(&mut self) -> Result<()> {
+        let loaded = load_config()?;
+        self.cfg = loaded;
+        self.config_load_error = None;
+        self.last_config_rev = config_revision();
+        self.dirty = false;
+        self.hotkeys_dirty = true;
+        self.tray_sig = 0;
+        self.sync_tray();
+        self.status_line = format!("Reloaded config ({} rules)", self.cfg.rules.len());
+        Ok(())
+    }
+
     fn save(&mut self) {
-        if let Err(e) = save_config(&mut self.cfg) {
-            self.status_line = format!("Save error: {e}");
-        } else {
-            self.dirty = false;
-            self.sync_tray();
-            self.status_line = format!("Saved ({} rules)", self.cfg.rules.len());
+        if let Some(ref err) = self.config_load_error {
+            self.status_line = format!("Save blocked (fix or reload invalid config first): {err}");
+            return;
+        }
+        match save_config_if_revision(&mut self.cfg, self.last_config_rev) {
+            Ok((_path, new_rev)) => {
+                self.last_config_rev = new_rev;
+                self.dirty = false;
+                self.sync_tray();
+                self.status_line = format!("Saved ({} rules)", self.cfg.rules.len());
+            }
+            Err(e) => {
+                self.status_line = format!("Save error: {e}");
+            }
         }
     }
 
     fn run_apply(&mut self, dry_run: bool, use_cache: bool) {
+        // When running as UI child under tray host, serialize live Apply through the host.
+        if self.ui_child && !dry_run {
+            match send_request(&IpcRequest::Action {
+                action: AppAction::ApplyNow,
+            }) {
+                Ok(resp) => self.status_line = resp.message,
+                Err(e) => self.status_line = format!("Host apply failed: {e}"),
+            }
+            return;
+        }
+        if self.apply_busy || self.apply_busy_flag.load(Ordering::Acquire) {
+            return;
+        }
         if use_cache && !dry_run {
             let (procs, applied, errors) = self.rt.tick(&self.cfg);
             self.procs = procs;
@@ -2058,15 +2418,237 @@ impl ThreadLodgeApp {
             }
             return;
         }
-        let report = apply_pass(&self.cfg, dry_run, None);
-        self.status_line = format!(
-            "{}Scanned {} | Matched {} | Applied {} | Errors {}",
-            if dry_run { "[dry-run] " } else { "" },
-            report.scanned_processes,
-            report.matched_processes,
-            report.applied_count,
-            report.error_count
-        );
+        self.apply_busy = true;
+        self.apply_busy_flag.store(true, Ordering::Release);
+        self.status_line = if dry_run {
+            "Running rule dry-run...".into()
+        } else {
+            "Applying rules...".into()
+        };
+        let cfg = self.cfg.clone();
+        let tx = self.bg_tx.clone();
+        let busy_flag = Arc::clone(&self.apply_busy_flag);
+        if let Err(e) = std::thread::Builder::new()
+            .name("tl-apply".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(busy_flag);
+                let started = Instant::now();
+                let report = apply_pass(&cfg, dry_run, None);
+                let elapsed_ms = started.elapsed().as_millis();
+                let _ = tx.send(BgResult::ApplyDone(report, elapsed_ms));
+            })
+        {
+            self.apply_busy = false;
+            self.apply_busy_flag.store(false, Ordering::Release);
+            self.status_line = format!("Failed to spawn apply worker: {e}");
+        }
+    }
+
+    fn execute_app_action(&mut self, act: AppAction, ctx: &egui::Context) -> String {
+        match act {
+            AppAction::ToggleWindow => {
+                if self.dirty {
+                    let msg = "Unsaved edits — save or discard before closing to tray".to_string();
+                    self.status_line = msg.clone();
+                    return msg;
+                }
+                if self.ui_child {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    "Window closed to tray".into()
+                } else {
+                    self.handover_to_tray = true;
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    "Switching to tray host".into()
+                }
+            }
+            AppAction::ShowWindow => {
+                self.window_visible.store(true, Ordering::Relaxed);
+                let _ = show_own_window("ThreadLodge");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.refresh_diag(true);
+                "Window shown".into()
+            }
+            AppAction::HideWindow => {
+                if self.dirty {
+                    let msg = "Unsaved edits — save or discard before closing to tray".to_string();
+                    self.status_line = msg.clone();
+                    return msg;
+                }
+                if self.ui_child {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    "Window closed to tray".into()
+                } else {
+                    self.handover_to_tray = true;
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    "Switching to tray host".into()
+                }
+            }
+            AppAction::ToggleGuard => {
+                let next = !self.guard_enabled;
+                if self.ui_child {
+                    match send_request(&IpcRequest::SetGuard { enabled: next }) {
+                        Ok(r) => {
+                            self.guard_enabled = next;
+                            self.status_line = r.message.clone();
+                            r.message
+                        }
+                        Err(e) => format!("Failed to toggle Guard on host: {e}"),
+                    }
+                } else {
+                    self.guard_enabled = next;
+                    self.sync_tray();
+                    let msg = format!(
+                        "Auto-Apply {}",
+                        if self.guard_enabled { "enabled" } else { "paused" }
+                    );
+                    self.status_line = msg.clone();
+                    msg
+                }
+            }
+            AppAction::ToggleGameMode => {
+                self.cfg.game_mode.enabled = true;
+                self.cfg.game_mode.manual_active = !self.cfg.game_mode.manual_active;
+                self.save();
+                format!(
+                    "Game Mode {}",
+                    if self.cfg.game_mode.manual_active { "ON" } else { "OFF" }
+                )
+            }
+            AppAction::ToggleProBalance => {
+                self.cfg.probalance.enabled = !self.cfg.probalance.enabled;
+                self.save();
+                format!(
+                    "ProBalance {}",
+                    if self.cfg.probalance.enabled { "enabled" } else { "disabled" }
+                )
+            }
+            AppAction::ApplyNow => {
+                self.run_apply(false, false);
+                "Rule apply triggered".into()
+            }
+            AppAction::TrimNow => {
+                let fg = foreground_pid();
+                let (cnt, mb) =
+                    self.rt
+                        .smart_trim
+                        .run_now(&self.cfg, &self.procs, fg, &mut self.rt.probalance);
+                let msg = format!("SmartTrim: trimmed {cnt} process(es), reclaimed {mb:.1} MB");
+                self.status_line = msg.clone();
+                msg
+            }
+            AppAction::ReloadConfig => {
+                if self.dirty {
+                    let msg = "Refusing reload while GUI has unsaved edits".to_string();
+                    self.status_line = msg.clone();
+                    msg
+                } else {
+                    match self.reload_from_disk() {
+                        Ok(()) => format!("Reloaded config ({} rules)", self.cfg.rules.len()),
+                        Err(e) => format!("Reload failed: {e}"),
+                    }
+                }
+            }
+            AppAction::CycleTrayMode => {
+                self.cfg.settings.tray_icon.mode = self.cfg.settings.tray_icon.mode.next();
+                self.tray_sig = 0;
+                self.save();
+                format!("Tray mode: {}", self.cfg.settings.tray_icon.mode.label())
+            }
+            AppAction::CycleTrayMetric => {
+                self.cfg.settings.tray_icon.metric = self.cfg.settings.tray_icon.metric.next();
+                self.tray_sig = 0;
+                self.save();
+                format!("Tray metric: {}", self.cfg.settings.tray_icon.metric.label())
+            }
+        }
+    }
+
+    fn current_tray_values(&self) -> (Option<f32>, f32, f32) {
+        let cpu = self.cpu_history.back().copied().unwrap_or(0.0);
+        let ram = self.cached_mem.load_pct as f32;
+        let temp = self.cached_sensors.acpi_temp_c;
+        let gpu = if self.cached_sensors.gpu_available {
+            Some(self.cached_sensors.gpu_util_pct)
+        } else {
+            None
+        };
+        let primary = metric_value(self.cfg.settings.tray_icon.metric, cpu, ram, temp, gpu);
+        (primary, ram, cpu)
+    }
+
+    fn update_dynamic_tray(&mut self) {
+        let interval = Duration::from_millis(self.cfg.settings.tray_icon.refresh_ms.clamp(500, 10_000));
+        if self.last_tray_update.elapsed() < interval && self.tray_sig != 0 {
+            return;
+        }
+        self.last_tray_update = Instant::now();
+        let (primary_opt, ram, _cpu) = self.current_tray_values();
+        if let Some(p) = primary_opt {
+            self.tray_cpu_hist.push_back(p);
+            if self.tray_cpu_hist.len() > 32 {
+                self.tray_cpu_hist.pop_front();
+            }
+        }
+        let Some(ref tray) = self.tray else { return };
+        let hist_slice: Vec<f32> = self.tray_cpu_hist.iter().copied().collect();
+        let sig = render_signature(&self.cfg.settings.tray_icon, primary_opt, ram, &hist_slice);
+        if sig == self.tray_sig {
+            return;
+        }
+        self.tray_sig = sig;
+        if self.cfg.settings.tray_icon.mode == TrayIconMode::Logo {
+            if let Some((rgba, w, h)) = load_icon_rgba()
+                && let Ok(icon) = TrayIconImage::from_rgba(rgba, w, h)
+            {
+                let _ = tray.icon.set_icon(Some(icon));
+            }
+        } else if let Some(primary) = primary_opt {
+            if let Some(rgba) =
+                render_tray_rgba(&self.cfg.settings.tray_icon, primary, ram, &hist_slice)
+                && let Ok(icon) = TrayIconImage::from_rgba(
+                    rgba,
+                    crate::tray_render::ICON_SIZE,
+                    crate::tray_render::ICON_SIZE,
+                )
+            {
+                let _ = tray.icon.set_icon(Some(icon));
+            }
+        } else {
+            let rgba = render_unavailable_rgba(&self.cfg.settings.tray_icon);
+            if let Ok(icon) = TrayIconImage::from_rgba(
+                rgba,
+                crate::tray_render::ICON_SIZE,
+                crate::tray_render::ICON_SIZE,
+            ) {
+                let _ = tray.icon.set_icon(Some(icon));
+            }
+        }
+        let metric_lbl = self.cfg.settings.tray_icon.metric.short();
+        let tip = if self.cfg.settings.tray_icon.mode == TrayIconMode::Logo {
+            self.rt.tray_tooltip()
+        } else {
+            let val_str = primary_opt
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "--".into());
+            format!(
+                "ThreadLodge | {metric_lbl} {val_str} | RAM {:.0}% | {}",
+                ram,
+                if self.guard_enabled { "Guard ON" } else { "Guard OFF" }
+            )
+        };
+        let _ = tray.icon.set_tooltip(Some(tip));
     }
 
     fn refresh_procs(&mut self) {
@@ -2084,10 +2666,18 @@ impl ThreadLodgeApp {
     }
 
     fn refresh_diag(&mut self, force: bool) {
-        let tab_code = match self.tab {
-            Tab::Performance => 1u8,
-            Tab::ProBalance => 2u8,
-            _ => 0u8,
+        let need_sensors_for_tray = self.tray.is_some()
+            && self.cfg.settings.tray_icon.mode != TrayIconMode::Logo
+            && matches!(
+                self.cfg.settings.tray_icon.metric,
+                TrayMetric::CpuTemp | TrayMetric::Gpu
+            );
+        let tab_code = if need_sensors_for_tray || matches!(self.tab, Tab::Performance) {
+            1u8
+        } else if matches!(self.tab, Tab::ProBalance) {
+            2u8
+        } else {
+            0u8
         };
         self.diag_tab.store(tab_code, Ordering::Relaxed);
         if force {
@@ -2200,7 +2790,31 @@ impl ThreadLodgeApp {
 impl eframe::App for ThreadLodgeApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.heartbeat_stop.store(true, Ordering::Relaxed);
-        self.rt.shutdown(&mut self.cfg);
+        // Drop IPC server and hotkeys before shutdown restoration.
+        self.ipc_server = None;
+        self.hotkeys = None;
+        // Wait briefly for any in-flight Apply worker to finish before restoring priorities.
+        let wait_start = Instant::now();
+        while self.apply_busy_flag.load(Ordering::Acquire)
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !self.ui_child {
+            self.rt.shutdown(&mut self.cfg);
+            if self.handover_to_tray {
+                let guard = self.guard_enabled;
+                self._single_instance = None;
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("gui").arg("--minimized");
+                    if guard {
+                        cmd.arg("--guard");
+                    }
+                    let _ = cmd.spawn();
+                }
+            }
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2223,10 +2837,6 @@ impl eframe::App for ThreadLodgeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
         }
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if is_minimized && self.cfg.settings.hide_when_minimized && self.tray.is_some() {
-            self.window_visible.store(false, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
         let want_low_impact = self.cfg.settings.low_impact_in_background
             && (is_minimized || !ctx.input(|i| i.viewport().focused.unwrap_or(true)));
         if want_low_impact != self.last_low_impact {
@@ -2241,12 +2851,14 @@ impl eframe::App for ThreadLodgeApp {
 
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
+            && !self.ui_child
+            && !self.ipc_quit_flag.load(Ordering::Acquire)
             && self.cfg.settings.minimize_to_tray_on_close
             && self.tray.is_some()
         {
-            self.window_visible.store(false, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // Mark handover so on_exit shuts down runtime, drops mutex/IPC, and THEN spawns tray host.
+            self.handover_to_tray = true;
+            self.quitting = true;
         }
 
         // Drain background worker results (restart, memory clean, power plan ops, file picker).
@@ -2274,6 +2886,17 @@ impl eframe::App for ThreadLodgeApp {
                     self.bg_busy = false;
                     self.status_line = format!("{}: +{mb:.1} MB available", act.label());
                     self.refresh_diag(true);
+                }
+                BgResult::ApplyDone(report, elapsed_ms) => {
+                    self.apply_busy = false;
+                    self.status_line = format!(
+                        "{}Scanned {} | Matched {} | Applied {} | Errors {} ({elapsed_ms} ms)",
+                        if report.dry_run { "[dry-run] " } else { "" },
+                        report.scanned_processes,
+                        report.matched_processes,
+                        report.applied_count,
+                        report.error_count
+                    );
                 }
                 BgResult::InspectDone(data) => {
                     self.extra.inspector_loading = false;
@@ -2359,9 +2982,21 @@ impl eframe::App for ThreadLodgeApp {
                     self.bg_busy = false;
                     self.cfg.settings.anti_stutter_owned_guid = Some(p.guid.clone());
                     if self.cfg.settings.anti_stutter_prev_guid.is_none() {
-                        self.cfg.settings.anti_stutter_prev_guid = prev;
+                        self.cfg.settings.anti_stutter_prev_guid = prev.clone();
                     }
-                    let _ = save_config(&mut self.cfg);
+                    let prev_rev = self.last_config_rev;
+                    let owned_g = p.guid.clone();
+                    if let Ok((_, rev_matched)) = update_config(|c| {
+                        let matched = config_revision() == prev_rev;
+                        c.settings.anti_stutter_owned_guid = Some(owned_g);
+                        if c.settings.anti_stutter_prev_guid.is_none() {
+                            c.settings.anti_stutter_prev_guid = prev;
+                        }
+                        Ok(matched)
+                    }) && rev_matched
+                    {
+                        self.last_config_rev = config_revision();
+                    }
                     self.status_line = format!("Activated {} (EPP=0, Boost=2, ParkingMin=100%)", p.name);
                     self.refresh_power_plans();
                 }
@@ -2373,7 +3008,16 @@ impl eframe::App for ThreadLodgeApp {
                     self.bg_busy = false;
                     self.cfg.settings.anti_stutter_prev_guid = None;
                     self.cfg.settings.anti_stutter_owned_guid = None;
-                    let _ = save_config(&mut self.cfg);
+                    let prev_rev = self.last_config_rev;
+                    if let Ok((_, rev_matched)) = update_config(|c| {
+                        let matched = config_revision() == prev_rev;
+                        c.settings.anti_stutter_prev_guid = None;
+                        c.settings.anti_stutter_owned_guid = None;
+                        Ok(matched)
+                    }) && rev_matched
+                    {
+                        self.last_config_rev = config_revision();
+                    }
                     self.status_line = match name {
                         Some(n) => format!("Restored power plan: {n}"),
                         None => "Previous power plan already active".into(),
@@ -2387,10 +3031,108 @@ impl eframe::App for ThreadLodgeApp {
             }
         }
 
+        // Drain IPC commands from CLI / second instances.
+        let mut ipc_msgs = Vec::new();
+        if let Some(ref srv) = self.ipc_server {
+            while let Ok(msg) = srv.rx.try_recv() {
+                ipc_msgs.push(msg);
+            }
+        }
+        for incoming in ipc_msgs {
+            let resp = match incoming.req {
+                IpcRequest::Ping => IpcResponse::ok("pong"),
+                IpcRequest::Status => IpcResponse::with_status(LiveStatusPayload {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    pid: std::process::id(),
+                    guard_enabled: self.guard_enabled,
+                    probalance_enabled: self.cfg.probalance.enabled,
+                    game_mode_active: self.rt.game_mode.active || self.cfg.game_mode.manual_active,
+                    keep_awake: self.cfg.settings.keep_awake,
+                    hotkeys_enabled: self.cfg.settings.hotkeys_enabled,
+                    cpu_pct: self.cpu_history.back().copied().unwrap_or(0.0),
+                    ram_pct: self.cached_mem.load_pct,
+                    restrained_count: self.rt.probalance.restrained_list().len(),
+                    rules_count: self.cfg.rules.len(),
+                    tray_mode: self.cfg.settings.tray_icon.mode,
+                    tray_metric: self.cfg.settings.tray_icon.metric,
+                }),
+                IpcRequest::Action { action } => {
+                    let msg = self.execute_app_action(action, ctx);
+                    IpcResponse::ok(msg)
+                }
+                IpcRequest::SetTray {
+                    mode,
+                    metric,
+                    color_mode,
+                    custom_color,
+                    bg_style,
+                } => {
+                    if let Some(m) = mode {
+                        self.cfg.settings.tray_icon.mode = m;
+                    }
+                    if let Some(mt) = metric {
+                        self.cfg.settings.tray_icon.metric = mt;
+                    }
+                    if let Some(cm) = color_mode {
+                        self.cfg.settings.tray_icon.color_mode = cm;
+                    }
+                    if let Some(cc) = custom_color {
+                        self.cfg.settings.tray_icon.custom_color = cc;
+                    }
+                    if let Some(bg) = bg_style {
+                        self.cfg.settings.tray_icon.bg_style = bg;
+                    }
+                    self.tray_sig = 0;
+                    self.save();
+                    self.update_dynamic_tray();
+                    IpcResponse::ok(format!(
+                        "Tray set to {} / {}",
+                        self.cfg.settings.tray_icon.mode.label(),
+                        self.cfg.settings.tray_icon.metric.label()
+                    ))
+                }
+                IpcRequest::SetGuard { enabled } => {
+                    self.guard_enabled = enabled;
+                    self.sync_tray();
+                    IpcResponse::ok(format!("Auto-Apply {}", if enabled { "enabled" } else { "paused" }))
+                }
+                IpcRequest::SetGameMode { active } => {
+                    self.cfg.game_mode.enabled = true;
+                    self.cfg.game_mode.manual_active = active;
+                    self.save();
+                    IpcResponse::ok(format!("Game Mode {}", if active { "ON" } else { "OFF" }))
+                }
+                IpcRequest::ReloadConfig => {
+                    if self.dirty {
+                        IpcResponse::err("Refusing IPC reload while GUI has unsaved edits")
+                    } else {
+                        match self.reload_from_disk() {
+                            Ok(()) => IpcResponse::ok(format!("Reloaded ({} rules)", self.cfg.rules.len())),
+                            Err(e) => IpcResponse::err(e.to_string()),
+                        }
+                    }
+                }
+                IpcRequest::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    IpcResponse::ok("Quitting ThreadLodge")
+                }
+            };
+            let _ = incoming.reply.send(resp);
+        }
+
         // Sync optional global hotkeys manager.
-        if self.cfg.settings.hotkeys_enabled && self.hotkeys.is_none() && !self.hotkeys_failed {
+        if !self.ui_child && self.hotkeys_dirty {
+            self.hotkeys = None;
+            self.hotkeys_failed = false;
+            self.hotkeys_dirty = false;
+        }
+        if !self.ui_child && self.cfg.settings.hotkeys_enabled && self.hotkeys.is_none() && !self.hotkeys_failed {
             let ctx_hk = ctx.clone();
-            let hk = HotkeyManager::start(move || ctx_hk.request_repaint());
+            let hk = HotkeyManager::start_with_bindings(
+                self.cfg.settings.hotkeys.bindings.clone(),
+                move || ctx_hk.request_repaint(),
+            );
             self.status_line = hk.status.summary();
             if hk.status.any_ok() {
                 self.hotkeys = Some(hk);
@@ -2417,34 +3159,7 @@ impl eframe::App for ThreadLodgeApp {
             }
         }
         for act in hk_events {
-            match act {
-                HotkeyAction::ToggleWindow => {
-                    let vis = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-                    if vis {
-                        self.window_visible.store(false, Ordering::Relaxed);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    } else {
-                        self.window_visible.store(true, Ordering::Relaxed);
-                        let _ = show_own_window("ThreadLodge");
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                }
-                HotkeyAction::ToggleGuard => {
-                    self.guard_enabled = !self.guard_enabled;
-                    self.sync_tray();
-                    self.status_line = format!(
-                        "Auto-Apply {}",
-                        if self.guard_enabled { "enabled (hotkey)" } else { "paused (hotkey)" }
-                    );
-                }
-                HotkeyAction::ToggleGameMode => {
-                    self.cfg.game_mode.enabled = true;
-                    self.cfg.game_mode.manual_active = !self.cfg.game_mode.manual_active;
-                    self.save();
-                }
-            }
+            self.execute_app_action(act, ctx);
         }
 
         let mut tray_open = self
@@ -2529,7 +3244,8 @@ impl eframe::App for ThreadLodgeApp {
             ctx.request_repaint();
         }
         let poll = Duration::from_millis(self.cfg.settings.poll_interval_ms.max(500));
-        if self.guard_enabled
+        if !self.ui_child
+            && self.guard_enabled
             && (self.last_guard_tick.elapsed() >= poll
                 || (etw_dirty && self.last_guard_tick.elapsed() >= Duration::from_millis(250)))
         {
@@ -2542,6 +3258,35 @@ impl eframe::App for ThreadLodgeApp {
             self.refresh_procs();
         }
         self.refresh_diag(false);
+        self.update_dynamic_tray();
+        if let Ok(mut st) = self.ipc_live_status.try_lock() {
+            st.guard_enabled = self.guard_enabled;
+            st.probalance_enabled = self.cfg.probalance.enabled;
+            st.game_mode_active = self.rt.game_mode.active || self.cfg.game_mode.manual_active;
+            st.keep_awake = self.cfg.settings.keep_awake;
+            st.hotkeys_enabled = self.cfg.settings.hotkeys_enabled;
+            st.cpu_pct = self.cpu_history.back().copied().unwrap_or(0.0);
+            st.ram_pct = self.cached_mem.load_pct;
+            st.restrained_count = self.rt.probalance.restrained_list().len();
+            st.rules_count = self.cfg.rules.len();
+            st.tray_mode = self.cfg.settings.tray_icon.mode;
+            st.tray_metric = self.cfg.settings.tray_icon.metric;
+        }
+        // Honor IPC quit immediately even when hidden to tray.
+        if self.ipc_quit_flag.load(Ordering::Acquire) && !self.quitting {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Hidden-in-tray fast path: skip full egui layout & GL rendering and throttle
+        // eframe/winit's Windows SW_HIDE RedrawRequested loop (fixes 100%-of-1-core spin!).
+        if !self.window_visible.load(Ordering::Relaxed) && !self.quitting {
+            let sleep_ms = 150u64;
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            ctx.request_repaint_after(Duration::from_millis(sleep_ms));
+            return;
+        }
+
         let repaint_ms = self.cfg.settings.update_speed.interval_ms().unwrap_or(1000);
         ctx.request_repaint_after(Duration::from_millis(repaint_ms.max(500)));
 
@@ -2587,10 +3332,11 @@ impl eframe::App for ThreadLodgeApp {
                         resp.on_hover_text(tip);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_btn(ui, "Apply Rules") {
+                        let apply_lbl = if self.apply_busy { "Applying..." } else { "Apply Rules" };
+                        if primary_btn(ui, apply_lbl) && !self.apply_busy {
                             self.run_apply(false, false);
                         }
-                        if secondary_btn(ui, "Dry-Run") {
+                        if secondary_btn(ui, "Dry-Run") && !self.apply_busy {
                             self.run_apply(true, false);
                         }
                         ui.add_space(6.0);
@@ -2601,8 +3347,18 @@ impl eframe::App for ThreadLodgeApp {
                         };
                         let mut g = self.guard_enabled;
                         if fluent_toggle(ui, &mut g, "") {
-                            self.guard_enabled = g;
-                            self.sync_tray();
+                            if self.ui_child {
+                                match send_request(&IpcRequest::SetGuard { enabled: g }) {
+                                    Ok(r) => {
+                                        self.guard_enabled = g;
+                                        self.status_line = r.message;
+                                    }
+                                    Err(e) => self.status_line = format!("Host guard toggle failed: {e}"),
+                                }
+                            } else {
+                                self.guard_enabled = g;
+                                self.sync_tray();
+                            }
                         }
                         ui.label(RichText::new(label).font(font_semibold(12.5)).color(color))
                             .on_hover_text("Automatically enforces your rules, ProBalance, SmartTrim, Game Mode, and power triggers every poll interval.");
@@ -2647,7 +3403,7 @@ impl eframe::App for ThreadLodgeApp {
                             self.require_admin_prompt(
                                 "Administrator Privileges",
                                 "Restart ThreadLodge as Administrator to unlock memory list tools, Anti-Stutter power plans, HKLM startup editing, and protected process controls.",
-                                autostart::admin_autostart_ps_command(None),
+                                autostart::elevate_once_ps_command(None),
                             );
                         }
                         ui.label(RichText::new("  |  ").font(font_regular(11.0)).color(TEXT_MUTED));
@@ -2702,7 +3458,7 @@ impl eframe::App for ThreadLodgeApp {
                 Tab::Rules => self.ui_rules(ui),
                 Tab::ProBalance => self.ui_probalance(ui),
                 Tab::PowerGame => self.ui_power_game(ui),
-                Tab::Network => crate::gui_extra::draw_network_tab(ui, &mut self.extra, &self.procs, self.bg_tx.clone(), &mut self.status_line),
+                Tab::Network => crate::gui_extra::draw_network_tab(ui, &mut self.extra, &self.procs, &mut self.icon_cache, self.bg_tx.clone(), &mut self.status_line),
                 Tab::Services => crate::gui_extra::draw_services_tab(ui, &mut self.extra, self.bg_tx.clone(), &mut self.status_line),
                 Tab::Hardware => {
                     if crate::gui_extra::draw_hardware_tab(ui, &mut self.extra, &mut self.cfg, self.is_admin, self.bg_tx.clone(), &mut self.status_line) {
@@ -3078,7 +3834,12 @@ impl eframe::App for ThreadLodgeApp {
                     if let Some(res) = result {
                         match res {
                             Ok(s) => {
-                                self.cfg = load_config().unwrap_or_default();
+                                if let Ok(loaded) = load_config() {
+                                    self.cfg = loaded;
+                                    self.config_load_error = None;
+                                    self.last_config_rev = config_revision();
+                                    self.dirty = false;
+                                }
                                 let warn_suffix = if s.warnings.is_empty() {
                                     String::new()
                                 } else {
@@ -3207,6 +3968,11 @@ impl eframe::App for ThreadLodgeApp {
                     ConfirmAction::RestoreBackup(name) => match restore_backup(&name) {
                         Ok(cfg) => {
                             self.cfg = cfg;
+                            self.config_load_error = None;
+                            self.last_config_rev = config_revision();
+                            self.dirty = false;
+                            self.hotkeys_dirty = true;
+                            self.tray_sig = 0;
                             self.status_line = format!("Restored {} rules from {name}", self.cfg.rules.len());
                             self.refresh_backups();
                         }
@@ -3853,9 +4619,12 @@ impl ThreadLodgeApp {
                         "Polling mode (ETW disabled)".into()
                     },
                 });
-                crate::gui_extra::draw_perf_thrash_and_dpc(
+                if crate::gui_extra::draw_perf_thrash_and_dpc(
                     ui,
+                    &mut self.extra,
                     &self.cached_sensors,
+                    self.diag_seq,
+                    self.cached_mem.load_pct,
                     &self.rt.core_perf,
                     self.cfg.settings.thrash_alerts_enabled,
                     self.cfg.settings.thrash_pages_per_sec,
@@ -3863,7 +4632,9 @@ impl ThreadLodgeApp {
                     &etw_st.note,
                     etw_st.active,
                     etw_st.events_received,
-                );
+                ) {
+                    self.tab = Tab::Settings;
+                }
             });
     }
 
@@ -3873,15 +4644,15 @@ impl ThreadLodgeApp {
         ui.horizontal(|ui| {
             fluent_search_box(ui, &mut self.proc_filter, "Search by name, title, or PID...", 260.0);
             ui.add_space(6.0);
-            for (lbl, mode) in [
-                ("Flat", crate::gui_extra::ProcViewMode::Flat),
-                ("Grouped", crate::gui_extra::ProcViewMode::Grouped),
-                ("Tree", crate::gui_extra::ProcViewMode::Tree),
-            ] {
-                if ui.selectable_label(self.extra.proc_view == mode, lbl).clicked() {
-                    self.extra.proc_view = mode;
-                }
-            }
+            fluent_segmented(
+                ui,
+                &mut self.extra.proc_view,
+                &[
+                    ("Flat", crate::gui_extra::ProcViewMode::Flat),
+                    ("Grouped", crate::gui_extra::ProcViewMode::Grouped),
+                    ("Tree", crate::gui_extra::ProcViewMode::Tree),
+                ],
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_btn(ui, "Refresh") {
                     self.refresh_procs();
@@ -3895,17 +4666,22 @@ impl ThreadLodgeApp {
         ui.add_space(10.0);
 
         if self.extra.proc_view != crate::gui_extra::ProcViewMode::Flat {
-            let mut inspect_req: Option<(u32, u64, Option<String>)> = None;
+            let mut action: Option<ProcAction> = None;
             let mut filter_req: Option<String> = None;
+            let mut clear_filter = false;
+            let l3_groups = self.rt.topology.l3_groups.clone();
             match self.extra.proc_view {
                 crate::gui_extra::ProcViewMode::Grouped => {
                     crate::gui_extra::draw_grouped_processes(
                         ui,
                         &self.procs,
                         &self.proc_filter,
-                        &mut self.extra.expanded_groups,
-                        &mut inspect_req,
+                        &mut self.extra,
+                        &mut self.icon_cache,
+                        &l3_groups,
+                        &mut action,
                         &mut filter_req,
+                        &mut clear_filter,
                     );
                 }
                 crate::gui_extra::ProcViewMode::Tree => {
@@ -3913,21 +4689,20 @@ impl ThreadLodgeApp {
                         ui,
                         &self.procs,
                         &self.proc_filter,
-                        &mut inspect_req,
+                        &mut self.extra,
+                        &mut self.icon_cache,
+                        &l3_groups,
+                        &mut action,
+                        &mut clear_filter,
                     );
                 }
                 crate::gui_extra::ProcViewMode::Flat => {}
             }
-            if let Some((pid, ct, exe)) = inspect_req {
-                crate::gui_extra::spawn_inspector(
-                    pid,
-                    ct,
-                    exe,
-                    &self.procs,
-                    &mut self.extra,
-                    self.bg_tx.clone(),
-                    ui.ctx(),
-                );
+            if clear_filter {
+                self.proc_filter.clear();
+            }
+            if let Some(act) = action {
+                self.handle_proc_action(act, ui.ctx());
             }
             if let Some(name) = filter_req {
                 self.proc_filter = name;
@@ -3968,7 +4743,9 @@ impl ThreadLodgeApp {
             };
             if desc { ord.reverse() } else { ord }
         });
+        let total_rows = rows.len();
         rows.truncate(200);
+        let truncated_rows = total_rows > rows.len();
 
         let mut action: Option<ProcAction> = None;
         let l3_groups = self.rt.topology.l3_groups.clone();
@@ -4012,23 +4789,23 @@ impl ThreadLodgeApp {
                             if self.proc_sort == ProcSort::Vram { self.proc_sort_desc = !self.proc_sort_desc; }
                             else { self.proc_sort = ProcSort::Vram; self.proc_sort_desc = true; }
                         }
-                        if sort_header_cell(ui, w_io, "I/O MB/s", self.proc_sort == ProcSort::Io, self.proc_sort_desc, true) {
+                        if sort_header_cell_tip(ui, w_io, "I/O MB/s", self.proc_sort == ProcSort::Io, self.proc_sort_desc, true, "Disk read + write speed in MB per second.") {
                             if self.proc_sort == ProcSort::Io { self.proc_sort_desc = !self.proc_sort_desc; }
                             else { self.proc_sort = ProcSort::Io; self.proc_sort_desc = true; }
                         }
-                        if sort_header_cell(ui, w_flt, "Faults/s", self.proc_sort == ProcSort::Faults, self.proc_sort_desc, true) {
+                        if sort_header_cell_tip(ui, w_flt, "Faults/s", self.proc_sort == ProcSort::Faults, self.proc_sort_desc, true, "Memory page faults per second (includes cached reads, not only disk swap).") {
                             if self.proc_sort == ProcSort::Faults { self.proc_sort_desc = !self.proc_sort_desc; }
                             else { self.proc_sort = ProcSort::Faults; self.proc_sort_desc = true; }
                         }
-                        if sort_header_cell(ui, w_hnd, "Handles", self.proc_sort == ProcSort::Handles, self.proc_sort_desc, true) {
+                        if sort_header_cell_tip(ui, w_hnd, "Handles", self.proc_sort == ProcSort::Handles, self.proc_sort_desc, true, "Open OS resources (files, keys, sockets, threads).") {
                             if self.proc_sort == ProcSort::Handles { self.proc_sort_desc = !self.proc_sort_desc; }
                             else { self.proc_sort = ProcSort::Handles; self.proc_sort_desc = true; }
                         }
-                        if sort_header_cell(ui, w_priv, "Priv MB", self.proc_sort == ProcSort::PrivateMem, self.proc_sort_desc, true) {
+                        if sort_header_cell_tip(ui, w_priv, "Priv MB", self.proc_sort == ProcSort::PrivateMem, self.proc_sort_desc, true, "Private memory owned exclusively by this app.") {
                             if self.proc_sort == ProcSort::PrivateMem { self.proc_sort_desc = !self.proc_sort_desc; }
                             else { self.proc_sort = ProcSort::PrivateMem; self.proc_sort_desc = true; }
                         }
-                        if sort_header_cell(ui, w_ws, "WS MB", self.proc_sort == ProcSort::WorkingSet, self.proc_sort_desc, true) {
+                        if sort_header_cell_tip(ui, w_ws, "WS MB", self.proc_sort == ProcSort::WorkingSet, self.proc_sort_desc, true, "Working Set: RAM used right now (includes shared DLLs).") {
                             if self.proc_sort == ProcSort::WorkingSet { self.proc_sort_desc = !self.proc_sort_desc; }
                             else { self.proc_sort = ProcSort::WorkingSet; self.proc_sort_desc = true; }
                         }
@@ -4044,6 +4821,17 @@ impl ThreadLodgeApp {
                     });
                     ui.add_space(2.0);
                     ui.separator();
+
+                    if rows.is_empty() {
+                        crate::gui_extra::draw_empty_state(ui, "No matching processes", "Try clearing your search filter.");
+                    } else if truncated_rows {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Showing top 200 of {total_rows} processes — use search to narrow."))
+                                .font(font_regular(11.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
 
                     egui::ScrollArea::vertical()
                         .id_salt("procs_scroll")
@@ -4195,91 +4983,95 @@ impl ThreadLodgeApp {
         });
 
         if let Some(act) = action {
-            match act {
-                ProcAction::AddRule(n) => {
-                    self.new_proc_name = n;
-                    self.tab = Tab::Rules;
-                }
-                ProcAction::Trim(pid, name) => match trim_working_set(pid) {
-                    Ok(mb) => self.status_line = format!("Trimmed {name} (PID {pid}): reclaimed {mb:.1} MB"),
-                    Err(e) => self.status_line = format!("Trim failed: {e}"),
-                },
-                ProcAction::Eco(pid, name, on) => {
-                    if self.cfg.settings.confirm_eco_mode {
-                        self.pending_eco = Some((pid, name, on));
-                    } else {
-                        match set_process_eco_mode(pid, on) {
-                            Ok(()) => self.status_line = format!("{} EcoQoS on {name} (PID {pid})", if on { "Enabled" } else { "Disabled" }),
-                            Err(e) => self.status_line = format!("EcoQoS failed: {e}"),
-                        }
+            self.handle_proc_action(act, ui.ctx());
+        }
+    }
+
+    fn handle_proc_action(&mut self, act: ProcAction, ctx: &egui::Context) {
+        match act {
+            ProcAction::AddRule(n) => {
+                self.new_proc_name = n;
+                self.tab = Tab::Rules;
+            }
+            ProcAction::Trim(pid, name) => match trim_working_set(pid) {
+                Ok(mb) => self.status_line = format!("Trimmed {name} (PID {pid}): reclaimed {mb:.1} MB"),
+                Err(e) => self.status_line = format!("Trim failed: {e}"),
+            },
+            ProcAction::Eco(pid, name, on) => {
+                if self.cfg.settings.confirm_eco_mode {
+                    self.pending_eco = Some((pid, name, on));
+                } else {
+                    match set_process_eco_mode(pid, on) {
+                        Ok(()) => self.status_line = format!("{} EcoQoS on {name} (PID {pid})", if on { "Enabled" } else { "Disabled" }),
+                        Err(e) => self.status_line = format!("EcoQoS failed: {e}"),
                     }
                 }
-                ProcAction::Priority(pid, name, p) => match set_process_priority(pid, p) {
-                    Ok(()) => self.status_line = format!("Set {name} (PID {pid}) priority to {p:?}"),
-                    Err(e) => self.status_line = format!("Priority failed: {e}"),
-                },
-                ProcAction::CpuPreset(pid, name, preset) => {
-                    let (ids, _, _) = self.rt.topology.resolve_preset(preset);
-                    match set_process_cpu_set_ids(pid, &ids) {
-                        Ok(n) => self.status_line = format!("Pinned {name} (PID {pid}) to {} ({n} threads)", preset.label()),
-                        Err(e) => self.status_line = format!("CPU preset failed: {e}"),
-                    }
+            }
+            ProcAction::Priority(pid, name, p) => match set_process_priority(pid, p) {
+                Ok(()) => self.status_line = format!("Set {name} (PID {pid}) priority to {p:?}"),
+                Err(e) => self.status_line = format!("Priority failed: {e}"),
+            },
+            ProcAction::CpuPreset(pid, name, preset) => {
+                let (ids, _, _) = self.rt.topology.resolve_preset(preset);
+                match set_process_cpu_set_ids(pid, &ids) {
+                    Ok(n) => self.status_line = format!("Pinned {name} (PID {pid}) to {} ({n} threads)", preset.label()),
+                    Err(e) => self.status_line = format!("CPU preset failed: {e}"),
                 }
-                ProcAction::GpuPref(_pid, name, exe, pref) => match set_app_gpu_preference(&exe, pref) {
-                    Ok(()) => self.status_line = format!("Set {name} GPU preference to {} (applies on restart)", pref.label()),
-                    Err(e) => self.status_line = format!("GPU preference failed: {e}"),
-                },
-                ProcAction::KeepTimers(pid, name, on) => match set_process_ignore_timer_res(pid, on) {
-                    Ok(()) => self.status_line = format!("Enabled precise background timers for {name} (PID {pid})"),
-                    Err(e) => self.status_line = format!("Timer exemption failed: {e}"),
-                },
-                ProcAction::OpenLocation(exe) => {
-                    if let Err(e) = open_file_location(&exe) {
-                        self.status_line = format!("Open location failed: {e}");
-                    }
+            }
+            ProcAction::GpuPref(_pid, name, exe, pref) => match set_app_gpu_preference(&exe, pref) {
+                Ok(()) => self.status_line = format!("Set {name} GPU preference to {} (applies on restart)", pref.label()),
+                Err(e) => self.status_line = format!("GPU preference failed: {e}"),
+            },
+            ProcAction::KeepTimers(pid, name, on) => match set_process_ignore_timer_res(pid, on) {
+                Ok(()) => self.status_line = format!("Enabled precise background timers for {name} (PID {pid})"),
+                Err(e) => self.status_line = format!("Timer exemption failed: {e}"),
+            },
+            ProcAction::OpenLocation(exe) => {
+                if let Err(e) = open_file_location(&exe) {
+                    self.status_line = format!("Open location failed: {e}");
                 }
-                ProcAction::Restart(pid, ct, name, exe) => {
-                    self.pending_restart = Some((pid, ct, name, exe));
+            }
+            ProcAction::Restart(pid, ct, name, exe) => {
+                self.pending_restart = Some((pid, ct, name, exe));
+            }
+            ProcAction::Kill(pid, ct, name, tree) => {
+                self.pending_kill = Some((pid, ct, name, tree));
+            }
+            ProcAction::AddGame(n) => {
+                if !self.cfg.game_mode.process_list.contains(&n) {
+                    self.cfg.game_mode.process_list.push(n.clone());
+                    self.save();
+                    self.status_line = format!("Added '{n}' to Game Mode list");
                 }
-                ProcAction::Kill(pid, ct, name, tree) => {
-                    self.pending_kill = Some((pid, ct, name, tree));
+            }
+            ProcAction::AddPbExcl(n) => {
+                if !self.cfg.probalance.exclusions.contains(&n) {
+                    self.cfg.probalance.exclusions.push(n.clone());
+                    self.save();
+                    self.status_line = format!("Excluded '{n}' from ProBalance");
                 }
-                ProcAction::AddGame(n) => {
-                    if !self.cfg.game_mode.process_list.contains(&n) {
-                        self.cfg.game_mode.process_list.push(n.clone());
-                        self.save();
-                        self.status_line = format!("Added '{n}' to Game Mode list");
-                    }
+            }
+            ProcAction::AddDeny(n) => {
+                if !self.cfg.settings.short_lived_denylist.contains(&n) {
+                    self.cfg.settings.short_lived_denylist.push(n.clone());
+                    self.save();
+                    self.status_line = format!("Added '{n}' to CLI denylist");
                 }
-                ProcAction::AddPbExcl(n) => {
-                    if !self.cfg.probalance.exclusions.contains(&n) {
-                        self.cfg.probalance.exclusions.push(n.clone());
-                        self.save();
-                        self.status_line = format!("Excluded '{n}' from ProBalance");
-                    }
-                }
-                ProcAction::AddDeny(n) => {
-                    if !self.cfg.settings.short_lived_denylist.contains(&n) {
-                        self.cfg.settings.short_lived_denylist.push(n.clone());
-                        self.save();
-                        self.status_line = format!("Added '{n}' to CLI denylist");
-                    }
-                }
-                ProcAction::CopyText(t) => {
-                    ui.ctx().copy_text(t.clone());
-                    self.status_line = format!("Copied '{t}'");
-                }
-                ProcAction::Inspect(pid, ct, exe) => {
-                    crate::gui_extra::spawn_inspector(
-                        pid,
-                        ct,
-                        exe,
-                        &self.procs,
-                        &mut self.extra,
-                        self.bg_tx.clone(),
-                        ui.ctx(),
-                    );
-                }
+            }
+            ProcAction::CopyText(t) => {
+                ctx.copy_text(t.clone());
+                self.status_line = format!("Copied '{t}'");
+            }
+            ProcAction::Inspect(pid, ct, exe) => {
+                crate::gui_extra::spawn_inspector(
+                    pid,
+                    ct,
+                    exe,
+                    &self.procs,
+                    &mut self.extra,
+                    self.bg_tx.clone(),
+                    ctx,
+                );
             }
         }
     }
@@ -4435,7 +5227,16 @@ impl ThreadLodgeApp {
                         description: None,
                         updated_at: Utc::now(),
                     };
-                    if let Some(slot) = self.cfg.rules.iter_mut().find(|r| r.normalized_process_name() == norm) {
+                    if let Some(slot) = self.cfg.rules.iter_mut().find(|r| {
+                        r.normalized_process_name() == norm
+                            && r.executable_path
+                                .as_deref()
+                                .map(|s| s.to_ascii_lowercase())
+                                == rule
+                                    .executable_path
+                                    .as_deref()
+                                    .map(|s| s.to_ascii_lowercase())
+                    }) {
                         *slot = rule;
                     } else {
                         self.cfg.rules.push(rule);
@@ -5142,12 +5943,16 @@ impl ThreadLodgeApp {
                         } else {
                             self.cfg.rules.push(rule);
                         }
-                    } else if let Some(slot) = self
-                        .cfg
-                        .rules
-                        .iter_mut()
-                        .find(|r| r.normalized_process_name() == rule.normalized_process_name())
-                    {
+                    } else if let Some(slot) = self.cfg.rules.iter_mut().find(|r| {
+                        r.normalized_process_name() == rule.normalized_process_name()
+                            && r.executable_path
+                                .as_deref()
+                                .map(|s| s.to_ascii_lowercase())
+                                == rule
+                                    .executable_path
+                                    .as_deref()
+                                    .map(|s| s.to_ascii_lowercase())
+                    }) {
                         *slot = rule;
                     } else {
                         self.cfg.rules.push(rule);
@@ -5312,7 +6117,7 @@ impl ThreadLodgeApp {
                             self.require_admin_prompt(
                                 "Administrator Required",
                                 &format!("'{}' calls NtSetSystemInformation and requires Administrator privileges.", act.label()),
-                                autostart::admin_autostart_ps_command(None),
+                                autostart::elevate_once_ps_command(None),
                             );
                         } else if matches!(
                             act,
@@ -5452,7 +6257,7 @@ impl ThreadLodgeApp {
                                     self.require_admin_prompt(
                                         "Administrator Required",
                                         "Creating and configuring the Anti-Stutter power plan requires Administrator privileges.",
-                                        autostart::admin_autostart_ps_command(None),
+                                        autostart::elevate_once_ps_command(None),
                                     );
                                 } else if self.bg_busy {
                                     self.status_line = "Another system action is still running...".into();
@@ -5730,7 +6535,7 @@ impl ThreadLodgeApp {
             self.require_admin_prompt(
                 "Administrator Required",
                 "Modifying HKLM startup entries requires Administrator privileges.",
-                autostart::admin_autostart_ps_command(None),
+                autostart::elevate_once_ps_command(None),
             );
         }
         if let Some((i, en)) = toggle_idx
@@ -5756,8 +6561,24 @@ impl ThreadLodgeApp {
     }
 
     fn ui_telemetry(&mut self, ui: &mut egui::Ui) {
-        let st = telemetry_status(&self.cfg.telemetry);
-        let summary = summarize_usage(6, 8);
+        let rev = std::fs::metadata(crate::telemetry::usage_log_path())
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (m.len(), mt)
+            });
+        if self.usage_cache.is_none() || self.usage_cache_rev != rev {
+            let st = telemetry_status(&self.cfg.telemetry);
+            let summary = summarize_usage(6, 8);
+            self.usage_cache = Some((st, summary));
+            self.usage_cache_rev = rev;
+        }
+        let (st, summary) = self.usage_cache.clone().unwrap();
         let mut changed = false;
 
         egui::ScrollArea::vertical()
@@ -6464,9 +7285,207 @@ impl ThreadLodgeApp {
                     if fluent_toggle(
                         ui,
                         &mut self.cfg.settings.hotkeys_enabled,
-                        "Enable global hotkeys (Ctrl+Shift+T show/hide, M guard, G game mode)",
+                        "Enable optional built-in global hotkeys (turn OFF if you use AutoHotkey)",
                     ) {
+                        self.hotkeys_dirty = true;
                         self.dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    let mut remove_hk: Option<usize> = None;
+                    for idx in 0..self.cfg.settings.hotkeys.bindings.len() {
+                        ui.horizontal_wrapped(|ui| {
+                            let b = &mut self.cfg.settings.hotkeys.bindings[idx];
+                            if fluent_checkbox(ui, &mut b.enabled, "") {
+                                self.hotkeys_dirty = true;
+                                self.dirty = true;
+                            }
+                            if fluent_text_input(ui, &mut b.combo, "Ctrl+Shift+T", 130.0).changed() {
+                                self.hotkeys_dirty = true;
+                                self.dirty = true;
+                            }
+                            ui.label(RichText::new(b.action.label()).color(TEXT_SECONDARY));
+                            let cli_hint = format!("threadlodge trigger {}", b.action.cli_name());
+                            if secondary_btn(ui, "Copy CLI") {
+                                ui.ctx().copy_text(cli_hint.clone());
+                                self.status_line = format!("Copied '{cli_hint}'");
+                            }
+                            if secondary_btn(ui, "Remove") {
+                                remove_hk = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove_hk {
+                        self.cfg.settings.hotkeys.bindings.remove(i);
+                        self.hotkeys_dirty = true;
+                        self.dirty = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        fluent_text_input(ui, &mut self.hotkey_draft_combo, "Ctrl+Alt+T", 130.0);
+                        egui::ComboBox::from_id_salt("hk_new_action")
+                            .selected_text(self.hotkey_draft_action.label())
+                            .show_ui(ui, |ui| {
+                                for &act in AppAction::ALL {
+                                    ui.selectable_value(&mut self.hotkey_draft_action, act, act.label());
+                                }
+                            });
+                        if secondary_btn(ui, "Add Hotkey") {
+                            let combo = self.hotkey_draft_combo.trim().to_string();
+                            match crate::hotkeys::parse_hotkey_combo(&combo) {
+                                Ok(_) => {
+                                    self.cfg.settings.hotkeys.bindings.push(HotkeyBinding {
+                                        combo,
+                                        action: self.hotkey_draft_action,
+                                        enabled: true,
+                                    });
+                                    self.hotkeys_dirty = true;
+                                    self.dirty = true;
+                                }
+                                Err(e) => {
+                                    self.status_line = format!("Invalid hotkey: {e}");
+                                }
+                            }
+                        }
+                    });
+                    if let Some(ref hk) = self.hotkeys {
+                        ui.label(RichText::new(hk.status.summary()).font(font_regular(11.5)).color(TEXT_MUTED));
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    section_title(ui, "Dynamic Tray Icon");
+                    ui.add_space(6.0);
+                    let (cur_val, cur_ram, _) = self.current_tray_values();
+                    let hist_vec: Vec<f32> = self.tray_cpu_hist.iter().copied().collect();
+                    let preview_sig = render_signature(&self.cfg.settings.tray_icon, cur_val, cur_ram, &hist_vec);
+                    if self.tray_preview_tex.is_none() || self.tray_preview_sig != preview_sig {
+                        self.tray_preview_sig = preview_sig;
+                        let rgba = if self.cfg.settings.tray_icon.mode == TrayIconMode::Logo {
+                            load_icon_rgba().map(|(b, _, _)| b)
+                        } else if let Some(val) = cur_val {
+                            render_tray_rgba(&self.cfg.settings.tray_icon, val, cur_ram, &hist_vec)
+                        } else {
+                            Some(render_unavailable_rgba(&self.cfg.settings.tray_icon))
+                        };
+                        if let Some(bytes) = rgba
+                            && bytes.len() == (crate::tray_render::ICON_SIZE * crate::tray_render::ICON_SIZE * 4) as usize
+                        {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [crate::tray_render::ICON_SIZE as usize, crate::tray_render::ICON_SIZE as usize],
+                                &bytes,
+                            );
+                            self.tray_preview_tex = Some(ui.ctx().load_texture(
+                                "tray_icon_preview",
+                                img,
+                                egui::TextureOptions::NEAREST,
+                            ));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if let Some(ref tex) = self.tray_preview_tex {
+                            ui.image((tex.id(), Vec2::new(40.0, 40.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                egui::ComboBox::from_id_salt("tray_mode")
+                                    .selected_text(self.cfg.settings.tray_icon.mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            TrayIconMode::Logo,
+                                            TrayIconMode::Number,
+                                            TrayIconMode::Graph,
+                                            TrayIconMode::Bar,
+                                            TrayIconMode::DualBar,
+                                        ] {
+                                            if ui.selectable_value(&mut self.cfg.settings.tray_icon.mode, m, m.label()).changed() {
+                                                self.tray_sig = 0;
+                                                self.dirty = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("tray_metric")
+                                    .selected_text(self.cfg.settings.tray_icon.metric.label())
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            TrayMetric::Cpu,
+                                            TrayMetric::Ram,
+                                            TrayMetric::CpuTemp,
+                                            TrayMetric::Gpu,
+                                        ] {
+                                            if ui.selectable_value(&mut self.cfg.settings.tray_icon.metric, m, m.label()).changed() {
+                                                self.tray_sig = 0;
+                                                self.dirty = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("tray_color_mode")
+                                    .selected_text(self.cfg.settings.tray_icon.color_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for c in [
+                                            TrayColorMode::AutoThreshold,
+                                            TrayColorMode::Custom,
+                                            TrayColorMode::MonochromeLight,
+                                            TrayColorMode::MonochromeDark,
+                                        ] {
+                                            if ui.selectable_value(&mut self.cfg.settings.tray_icon.color_mode, c, c.label()).changed() {
+                                                self.tray_sig = 0;
+                                                self.dirty = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("tray_bg_style")
+                                    .selected_text(self.cfg.settings.tray_icon.bg_style.label())
+                                    .show_ui(ui, |ui| {
+                                        for b in [
+                                            TrayBgStyle::DarkPill,
+                                            TrayBgStyle::Transparent,
+                                            TrayBgStyle::LightPill,
+                                        ] {
+                                            if ui.selectable_value(&mut self.cfg.settings.tray_icon.bg_style, b, b.label()).changed() {
+                                                self.tray_sig = 0;
+                                                self.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            if self.cfg.settings.tray_icon.color_mode == TrayColorMode::Custom {
+                                form_row(ui, "Custom hex", |ui| {
+                                    if fluent_text_input(ui, &mut self.cfg.settings.tray_icon.custom_color, "#4DA3FF", 100.0).changed() {
+                                        self.tray_sig = 0;
+                                        self.dirty = true;
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    if self.cfg.settings.tray_icon.color_mode == TrayColorMode::AutoThreshold {
+                        let mut warn = self.cfg.settings.tray_icon.warn_threshold as u32;
+                        let mut crit = self.cfg.settings.tray_icon.crit_threshold as u32;
+                        form_row(ui, "Amber at %", |ui| {
+                            if responsive_slider_u32(ui, &mut warn, 20..=90) {
+                                self.cfg.settings.tray_icon.warn_threshold = warn as u8;
+                                self.tray_sig = 0;
+                                self.dirty = true;
+                            }
+                        });
+                        form_row(ui, "Red at %", |ui| {
+                            if responsive_slider_u32(ui, &mut crit, 40..=99) {
+                                self.cfg.settings.tray_icon.crit_threshold = crit as u8;
+                                self.tray_sig = 0;
+                                self.dirty = true;
+                            }
+                        });
+                    }
+                    form_row(ui, "Tray refresh (ms)", |ui| {
+                        if responsive_slider_u64(ui, &mut self.cfg.settings.tray_icon.refresh_ms, 500..=5000) {
+                            self.dirty = true;
+                        }
+                    });
+                    if self.config_load_error.is_some() {
+                        ui.add_space(6.0);
+                        if secondary_btn(ui, "Reload config from disk") {
+                            let _ = self.reload_from_disk();
+                        }
                     }
                 });
 
@@ -6545,7 +7564,7 @@ impl ThreadLodgeApp {
                             self.require_admin_prompt(
                                 "Administrator Privileges",
                                 "Restart ThreadLodge as Administrator to unlock memory list tools, Anti-Stutter power plans, HKLM startup editing, and Task Scheduler admin autostart.",
-                                autostart::admin_autostart_ps_command(None),
+                                autostart::elevate_once_ps_command(None),
                             );
                         }
                         if self.registered && danger_btn(ui, "Unregister") {
@@ -6589,10 +7608,61 @@ fn parse_mask_opt(s: &str) -> Option<u64> {
     }
 }
 
-pub fn run_gui(start_guard: bool, start_minimized: bool) -> Result<()> {
+pub fn run_gui_child() -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ThreadLodge")
-        .with_visible(!start_minimized)
+        .with_visible(true)
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([820.0, 540.0]);
+    if let Some((rgba, width, height)) = load_icon_rgba() {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width,
+            height,
+        });
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    let host_guard = send_request(&IpcRequest::Status)
+        .ok()
+        .and_then(|r| r.status)
+        .map(|s| s.guard_enabled)
+        .unwrap_or(false);
+    eframe::run_native(
+        "ThreadLodge",
+        options,
+        Box::new(move |cc| {
+            apply_fluent_theme(&cc.egui_ctx);
+            Ok(Box::new(ThreadLodgeApp::new(host_guard, false, true, None, &cc.egui_ctx)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
+    Ok(())
+}
+
+pub fn run_gui(start_guard: bool, start_minimized: bool) -> Result<()> {
+    if start_minimized {
+        return crate::tray_host::run_tray_host(start_guard);
+    }
+    // Enforce single instance; if already running, signal existing instance via IPC and exit cleanly.
+    let single_instance = match acquire_single_instance() {
+        Some(g) => Some(g),
+        None => {
+            let _ = send_request(&IpcRequest::Action {
+                action: AppAction::ShowWindow,
+            });
+            if start_guard {
+                let _ = send_request(&IpcRequest::SetGuard { enabled: true });
+            }
+            return Ok(());
+        }
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ThreadLodge")
+        .with_visible(true)
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([820.0, 540.0]);
     if let Some((rgba, width, height)) = load_icon_rgba() {
@@ -6611,9 +7681,38 @@ pub fn run_gui(start_guard: bool, start_minimized: bool) -> Result<()> {
         options,
         Box::new(move |cc| {
             apply_fluent_theme(&cc.egui_ctx);
-            Ok(Box::new(ThreadLodgeApp::new(start_guard, start_minimized, &cc.egui_ctx)))
+            Ok(Box::new(ThreadLodgeApp::new(
+                start_guard,
+                false,
+                false,
+                single_instance,
+                &cc.egui_ctx,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod modal_bounds_tests {
+    use super::normalize_modal_bounds;
+
+    #[test]
+    fn modal_bounds_never_panic_for_all_dialog_heights() {
+        for (dw, dh) in [
+            (460.0, 190.0), // Remove IFEO
+            (460.0, 195.0), // Remove All IFEO
+            (460.0, 200.0), // End Process / Stop Service / Change MSI Mode
+            (480.0, 240.0), // Confirm Close Handle
+            (540.0, 420.0),
+            (720.0, 620.0),
+        ] {
+            for (sw, sh) in [(1920.0, 1080.0), (1024.0, 768.0), (360.0, 240.0)] {
+                let (mw, mh) = normalize_modal_bounds(sw, sh, dw, dh);
+                assert!(mw.is_finite() && mh.is_finite());
+                assert!(mw > 0.0 && mh > 0.0);
+            }
+        }
+    }
 }

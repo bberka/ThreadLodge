@@ -8,11 +8,12 @@ use crate::telemetry::TelemetryLogger;
 use crate::topology::CpuTopology;
 use crate::win::{
     CorePerfRaw, MemoryCleanAction, ProcessEntry, SessionState, detect_session_state,
-    foreground_pid, get_process_priority, idle_duration_secs, is_elevated, list_processes,
+    foreground_pid, get_process_io_priority, get_process_page_priority, get_process_priority,
+    get_process_priority_boost_disabled, idle_duration_secs, is_elevated, list_processes,
     memory_status, prune_job_handles, query_per_core_perf, run_memory_clean, set_keep_awake,
     set_process_affinity, set_process_cpu_set_ids, set_process_eco_mode, set_process_io_priority,
     set_process_page_priority, set_process_priority, set_process_priority_boost_disabled,
-    standby_memory_info, system_stats, trim_working_set,
+    standby_memory_info, system_stats, trim_working_set, verify_pid_identity,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -86,8 +87,11 @@ struct RestrainedEntry {
     original_priority: PriorityClass,
     applied_priority: PriorityClass,
     lowered_io: bool,
+    original_io: Option<IoPriority>,
     lowered_page: bool,
+    original_page: Option<u32>,
     disabled_boost: bool,
+    original_boost_disabled: Option<bool>,
     enabled_eco: bool,
     peak_cpu_pct: f64,
     restrained_at: Instant,
@@ -246,6 +250,7 @@ pub struct ProBalanceState {
     boosted_fg: Option<BoostedFg>,
     pub mode: Option<SchedulerMode>,
     pub events: VecDeque<ProBalanceEvent>,
+    pub events_gen: u64,
     history_enabled: bool,
     max_events: usize,
 }
@@ -272,6 +277,7 @@ impl ProBalanceState {
         while self.events.len() > cap {
             self.events.pop_back();
         }
+        self.events_gen = self.events_gen.wrapping_add(1);
     }
 
     pub fn restrained_list(&self) -> Vec<RestrainedInfo> {
@@ -406,18 +412,26 @@ impl ProBalanceState {
         }
         for (pid, cpu_pct, reason) in to_restore {
             if let Some(r) = self.restrained.remove(&pid) {
-                let _ = set_process_priority(pid, r.original_priority);
-                if r.lowered_io {
-                    let _ = set_process_io_priority(pid, IoPriority::Normal);
-                }
-                if r.lowered_page {
-                    let _ = set_process_page_priority(pid, 5);
-                }
-                if r.disabled_boost {
-                    let _ = set_process_priority_boost_disabled(pid, false);
-                }
-                if r.enabled_eco {
-                    let _ = set_process_eco_mode(pid, false);
+                if verify_pid_identity(pid, r.creation_time_100ns) {
+                    let _ = set_process_priority(pid, r.original_priority);
+                    if r.lowered_io {
+                        let _ = set_process_io_priority(
+                            pid,
+                            r.original_io.unwrap_or(IoPriority::Normal),
+                        );
+                    }
+                    if r.lowered_page {
+                        let _ = set_process_page_priority(pid, r.original_page.unwrap_or(5));
+                    }
+                    if r.disabled_boost {
+                        let _ = set_process_priority_boost_disabled(
+                            pid,
+                            r.original_boost_disabled.unwrap_or(false),
+                        );
+                    }
+                    if r.enabled_eco {
+                        let _ = set_process_eco_mode(pid, false);
+                    }
                 }
                 self.push_event(ProBalanceEvent {
                     timestamp: Utc::now(),
@@ -482,10 +496,25 @@ impl ProBalanceState {
                         && orig != PriorityClass::Idle
                         && set_process_priority(p.pid, target_prio).is_ok()
                     {
+                        let orig_io = if pb.lower_io_priority {
+                            get_process_io_priority(p.pid)
+                        } else {
+                            None
+                        };
                         let lowered_io = pb.lower_io_priority
                             && set_process_io_priority(p.pid, IoPriority::Low).is_ok();
+                        let orig_page = if pb.lower_page_priority {
+                            get_process_page_priority(p.pid)
+                        } else {
+                            None
+                        };
                         let lowered_page = pb.lower_page_priority
                             && set_process_page_priority(p.pid, 2).is_ok();
+                        let orig_boost_disabled = if pb.disable_boost_on_restraint {
+                            get_process_priority_boost_disabled(p.pid)
+                        } else {
+                            None
+                        };
                         let disabled_boost = pb.disable_boost_on_restraint
                             && set_process_priority_boost_disabled(p.pid, true).is_ok();
                         let enabled_eco = pb.eco_on_restraint
@@ -498,8 +527,11 @@ impl ProBalanceState {
                                 original_priority: orig,
                                 applied_priority: target_prio,
                                 lowered_io,
+                                original_io: orig_io,
                                 lowered_page,
+                                original_page: orig_page,
                                 disabled_boost,
+                                original_boost_disabled: orig_boost_disabled,
                                 enabled_eco,
                                 peak_cpu_pct: p.cpu_pct,
                                 restrained_at: now,
@@ -531,7 +563,9 @@ impl ProBalanceState {
     }
 
     fn restore_boosted_fg(&mut self) {
-        if let Some(b) = self.boosted_fg.take() {
+        if let Some(b) = self.boosted_fg.take()
+            && verify_pid_identity(b.pid, b.creation_time_100ns)
+        {
             let _ = set_process_priority(b.pid, b.original_priority);
         }
     }
@@ -544,18 +578,26 @@ impl ProBalanceState {
     fn restore_all_with_reason(&mut self, reason: &str) {
         let entries: Vec<(u32, RestrainedEntry)> = self.restrained.drain().collect();
         for (pid, r) in entries {
-            let _ = set_process_priority(pid, r.original_priority);
-            if r.lowered_io {
-                let _ = set_process_io_priority(pid, IoPriority::Normal);
-            }
-            if r.lowered_page {
-                let _ = set_process_page_priority(pid, 5);
-            }
-            if r.disabled_boost {
-                let _ = set_process_priority_boost_disabled(pid, false);
-            }
-            if r.enabled_eco {
-                let _ = set_process_eco_mode(pid, false);
+            if verify_pid_identity(pid, r.creation_time_100ns) {
+                let _ = set_process_priority(pid, r.original_priority);
+                if r.lowered_io {
+                    let _ = set_process_io_priority(
+                        pid,
+                        r.original_io.unwrap_or(IoPriority::Normal),
+                    );
+                }
+                if r.lowered_page {
+                    let _ = set_process_page_priority(pid, r.original_page.unwrap_or(5));
+                }
+                if r.disabled_boost {
+                    let _ = set_process_priority_boost_disabled(
+                        pid,
+                        r.original_boost_disabled.unwrap_or(false),
+                    );
+                }
+                if r.enabled_eco {
+                    let _ = set_process_eco_mode(pid, false);
+                }
             }
             self.push_event(ProBalanceEvent {
                 timestamp: Utc::now(),
@@ -586,11 +628,8 @@ pub fn load_events() -> Vec<ProBalanceEvent> {
 
 pub fn save_events(events: &VecDeque<ProBalanceEvent>) {
     let p = events_log_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string(events) {
-        let _ = fs::write(p, json);
+        let _ = crate::config::atomic_write_file(&p, json.as_bytes());
     }
 }
 
@@ -715,14 +754,17 @@ pub struct GameModeState {
 
 impl GameModeState {
     pub fn restore_isolation(&mut self) {
-        for pid in self.isolated_game_pids.keys() {
-            let _ = set_process_cpu_set_ids(*pid, &[]);
+        for (pid, ct) in self.isolated_game_pids.drain() {
+            if verify_pid_identity(pid, ct) {
+                let _ = set_process_cpu_set_ids(pid, &[]);
+            }
         }
-        self.isolated_game_pids.clear();
-        for (pid, (_, did_eco)) in self.isolated_bg_pids.drain() {
-            let _ = set_process_cpu_set_ids(pid, &[]);
-            if did_eco {
-                let _ = set_process_eco_mode(pid, false);
+        for (pid, (ct, did_eco)) in self.isolated_bg_pids.drain() {
+            if verify_pid_identity(pid, ct) {
+                let _ = set_process_cpu_set_ids(pid, &[]);
+                if did_eco {
+                    let _ = set_process_eco_mode(pid, false);
+                }
             }
         }
     }
@@ -1249,7 +1291,7 @@ impl RuntimeEngine {
         }
 
         let report = apply_pass_with_procs(cfg, &procs, false, Some(&mut self.cache));
-        let before_events = self.probalance.events.len();
+        let before_events = self.probalance.events_gen;
 
         self.probalance.configure_history(
             cfg.settings.enable_event_history,
@@ -1367,9 +1409,9 @@ impl RuntimeEngine {
             self.game_mode.active,
         );
 
-        let added = self.probalance.events.len().saturating_sub(before_events);
-        self.events_dirty_count += added;
-        if self.events_dirty_count >= 5 || added > 0 {
+        let added = self.probalance.events_gen.saturating_sub(before_events);
+        self.events_dirty_count += added as usize;
+        if self.events_dirty_count > 0 {
             save_events(&self.probalance.events);
             self.events_dirty_count = 0;
         }
@@ -1379,6 +1421,7 @@ impl RuntimeEngine {
 
     fn run_group_caps_and_leaks(&mut self, cfg: &Config, procs: &[ProcessEntry]) {
         let now = Instant::now();
+        let mut desired_throttled: HashSet<(u32, u64)> = HashSet::new();
         for rule in cfg.rules.iter().filter(|r| r.enabled) {
             let has_cap = rule.max_instances.is_some() || rule.group_mem_limit_mb.is_some();
             let has_leak = rule.leak_alert_mb.is_some();
@@ -1449,6 +1492,7 @@ impl RuntimeEngine {
                     let ov_io = rule.overflow_io_priority.unwrap_or(IoPriority::VeryLow);
                     for p in &group[overflow_start..] {
                         let key = (p.pid, p.creation_time_100ns);
+                        desired_throttled.insert(key);
                         if !self.group_cap_throttled.contains_key(&key) {
                             let orig = get_process_priority(p.pid).unwrap_or(PriorityClass::Normal);
                             self.group_cap_throttled.insert(key, (orig, 0));
@@ -1490,13 +1534,32 @@ impl RuntimeEngine {
                         .filter_map(|(k, _)| self.group_cap_throttled.get(k).map(|&(op, _)| (*k, op)))
                         .collect();
                     for (key, orig_prio) in to_restore {
-                        let _ = set_process_priority(key.0, orig_prio);
-                        let _ = set_process_io_priority(key.0, IoPriority::Normal);
+                        if verify_pid_identity(key.0, key.1) {
+                            let _ = set_process_priority(key.0, orig_prio);
+                            let _ = set_process_io_priority(key.0, IoPriority::Normal);
+                        }
                         self.group_cap_throttled.remove(&key);
                         self.group_cap_names.remove(&key);
                     }
                 }
             }
+        }
+
+        // Reconcile actual vs desired throttled membership: restore any PID whose rule was removed,
+        // disabled, exited, or moved out of overflow.
+        let stale: Vec<((u32, u64), PriorityClass)> = self
+            .group_cap_throttled
+            .iter()
+            .filter(|(k, _)| !desired_throttled.contains(*k))
+            .map(|(k, &(op, _))| (*k, op))
+            .collect();
+        for (key, orig_prio) in stale {
+            if verify_pid_identity(key.0, key.1) {
+                let _ = set_process_priority(key.0, orig_prio);
+                let _ = set_process_io_priority(key.0, IoPriority::Normal);
+            }
+            self.group_cap_throttled.remove(&key);
+            self.group_cap_names.remove(&key);
         }
     }
 
@@ -1507,9 +1570,11 @@ impl RuntimeEngine {
         if cfg.settings.reset_changes_on_exit {
             self.probalance.restore_all();
             self.game_mode.restore_isolation();
-            for ((pid, _ct), (orig_prio, _)) in self.group_cap_throttled.drain() {
-                let _ = set_process_priority(pid, orig_prio);
-                let _ = set_process_io_priority(pid, IoPriority::Normal);
+            for ((pid, ct), (orig_prio, _)) in self.group_cap_throttled.drain() {
+                if verify_pid_identity(pid, ct) {
+                    let _ = set_process_priority(pid, orig_prio);
+                    let _ = set_process_io_priority(pid, IoPriority::Normal);
+                }
             }
             self.group_cap_names.clear();
             if cfg.settings.anti_stutter_owned_guid.is_some() {
@@ -1521,7 +1586,10 @@ impl RuntimeEngine {
                 .is_ok()
                 {
                     cfg.settings.anti_stutter_prev_guid = None;
-                    let _ = crate::config::save_config(cfg);
+                    let _ = crate::config::update_config(|disk| {
+                        disk.settings.anti_stutter_prev_guid = None;
+                        Ok(())
+                    });
                 }
             }
         }

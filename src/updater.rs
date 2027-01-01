@@ -249,9 +249,11 @@ fn http_get_bytes(host: &str, path: &str) -> Result<Vec<u8>> {
     const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_LOCATION: u32 = 33;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+    const MAX_REDIRECTS: usize = 5;
     const MAX_BYTES: usize = 64 * 1024 * 1024;
 
     #[link(name = "winhttp")]
@@ -328,57 +330,99 @@ fn http_get_bytes(host: &str, path: &str) -> Result<Vec<u8>> {
     if session.0.is_null() {
         bail!("WinHttpOpen failed.");
     }
-    let hw = wide(host);
-    let conn = HttpHandle(unsafe {
-        WinHttpConnect(session.0, hw.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
-    });
-    if conn.0.is_null() {
-        bail!("WinHttpConnect({host}) failed.");
-    }
-    let verb = wide("GET");
-    let pw = wide(path);
-    let req = HttpHandle(unsafe {
-        WinHttpOpenRequest(conn.0, verb.as_ptr(), pw.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE)
-    });
-    if req.0.is_null() {
-        bail!("WinHttpOpenRequest failed.");
-    }
-    let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    unsafe {
-        let _ = WinHttpSetOption(
-            req.0,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            &policy as *const u32 as *const c_void,
-            4,
-        );
-    }
-    let hdr = wide("Accept: application/vnd.github+json\r\n");
-    let sent = unsafe { WinHttpSendRequest(req.0, hdr.as_ptr(), u32::MAX, null(), 0, 0, 0) };
-    let recv = if sent != 0 {
-        unsafe { WinHttpReceiveResponse(req.0, null_mut()) }
-    } else {
-        0
-    };
-    if recv == 0 {
-        let err = std::io::Error::last_os_error();
-        bail!("HTTPS request to {host} failed: {err}");
-    }
+    let mut cur_host = host.to_string();
+    let mut cur_path = path.to_string();
+    let req = 'req: {
+        for _hop in 0..=MAX_REDIRECTS {
+            let (validated_host, validated_path) =
+                split_https_url(&format!("https://{cur_host}{cur_path}"))?;
+            let hw = wide(&validated_host);
+            let conn = HttpHandle(unsafe {
+                WinHttpConnect(session.0, hw.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+            });
+            if conn.0.is_null() {
+                bail!("WinHttpConnect({validated_host}) failed.");
+            }
+            let verb = wide("GET");
+            let pw = wide(&validated_path);
+            let req = HttpHandle(unsafe {
+                WinHttpOpenRequest(
+                    conn.0,
+                    verb.as_ptr(),
+                    pw.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            });
+            if req.0.is_null() {
+                bail!("WinHttpOpenRequest failed.");
+            }
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            unsafe {
+                let _ = WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    &policy as *const u32 as *const c_void,
+                    4,
+                );
+            }
+            let hdr = wide("Accept: application/vnd.github+json\r\n");
+            let sent = unsafe { WinHttpSendRequest(req.0, hdr.as_ptr(), u32::MAX, null(), 0, 0, 0) };
+            let recv = if sent != 0 {
+                unsafe { WinHttpReceiveResponse(req.0, null_mut()) }
+            } else {
+                0
+            };
+            if recv == 0 {
+                let err = std::io::Error::last_os_error();
+                bail!("HTTPS request to {validated_host} failed: {err}");
+            }
 
-    let mut status: u32 = 0;
-    let mut slen = 4u32;
-    let _ = unsafe {
-        WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            &mut status as *mut u32 as *mut c_void,
-            &mut slen,
-            null_mut(),
-        )
+            let mut status: u32 = 0;
+            let mut slen = 4u32;
+            let _ = unsafe {
+                WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    null(),
+                    &mut status as *mut u32 as *mut c_void,
+                    &mut slen,
+                    null_mut(),
+                )
+            };
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let mut loc_buf = vec![0u16; 2048];
+                let mut loc_len = (loc_buf.len() * 2) as u32;
+                let ok_loc = unsafe {
+                    WinHttpQueryHeaders(
+                        req.0,
+                        WINHTTP_QUERY_LOCATION,
+                        null(),
+                        loc_buf.as_mut_ptr() as *mut c_void,
+                        &mut loc_len,
+                        null_mut(),
+                    )
+                };
+                if ok_loc == 0 {
+                    bail!("Redirect HTTP {status} missing Location header.");
+                }
+                let n = (loc_len as usize / 2).min(loc_buf.len());
+                let loc = String::from_utf16_lossy(&loc_buf[..n]);
+                let loc = loc.trim_end_matches('\0').trim();
+                let (next_host, next_path) = split_https_url(loc)?;
+                cur_host = next_host;
+                cur_path = next_path;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                bail!("Unexpected HTTP status {status} from {validated_host}");
+            }
+            break 'req req;
+        }
+        bail!("Too many redirects (exceeded {MAX_REDIRECTS}).");
     };
-    if !(200..300).contains(&status) {
-        bail!("Unexpected HTTP status {status} from {host}");
-    }
 
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];

@@ -208,10 +208,25 @@ fn append_and_prune(sample: &UsageSample, cfg: &TelemetrySettings) -> std::io::R
     writeln!(f, "{line}")?;
     drop(f);
 
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() > cfg.max_bytes.max(64 * 1024)
-    {
-        let _ = prune_usage_log(cfg.max_bytes, cfg.retention_hours);
+    let mut need_prune = false;
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > cfg.max_bytes.max(64 * 1024) {
+            need_prune = true;
+        }
+    }
+    if !need_prune {
+        // Also run age-based retention periodically (at most once per hour).
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static LAST_AGE_PRUNE_TS: AtomicI64 = AtomicI64::new(0);
+        let now = Utc::now().timestamp();
+        let last = LAST_AGE_PRUNE_TS.load(Ordering::Relaxed);
+        if now - last >= 3600 {
+            LAST_AGE_PRUNE_TS.store(now, Ordering::Relaxed);
+            need_prune = true;
+        }
+    }
+    if need_prune {
+        prune_usage_log(cfg.max_bytes, cfg.retention_hours)?;
     }
     Ok(())
 }
@@ -251,14 +266,14 @@ pub fn prune_usage_log(max_bytes: u64, retention_hours: u64) -> std::io::Result<
         removed += 1;
     }
 
-    let tmp = path.with_extension("jsonl.tmp");
     let content = kept[start_idx..].join("\n");
-    if content.is_empty() {
-        fs::write(&tmp, "")?;
+    let data = if content.is_empty() {
+        String::new()
     } else {
-        fs::write(&tmp, format!("{content}\n"))?;
-    }
-    let _ = fs::rename(&tmp, &path);
+        format!("{content}\n")
+    };
+    crate::config::atomic_write_file(&path, data.as_bytes())
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(removed)
 }
 

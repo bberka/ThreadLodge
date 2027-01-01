@@ -266,7 +266,9 @@ pub enum PresetKind {
 impl PresetKind {
     pub fn parse_loose(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-            "linux" | "linux_smooth" | "smooth" => Ok(Self::LinuxSmooth),
+            "linux" | "linux_smooth" | "smooth" | "responsive" | "responsive_desktop" => {
+                Ok(Self::LinuxSmooth)
+            }
             "game" | "gaming" | "competitive_gaming" | "competitive" => Ok(Self::CompetitiveGaming),
             "battery" | "silent" | "battery_silent" | "eco" => Ok(Self::BatterySilent),
             "dev" | "workstation" | "dev_workstation" => Ok(Self::DevWorkstation),
@@ -467,7 +469,10 @@ pub fn normalize_proc_name(name: &str) -> String {
 }
 
 pub fn parse_cpu_sets(s: &str) -> Result<Vec<u32>> {
+    const MAX_CPU_INDEX: u32 = 4095;
+    const MAX_TOTAL_CPUS: usize = 1024;
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for part in s.split(',') {
         let t = part.trim();
         if t.is_empty() {
@@ -479,14 +484,26 @@ pub fn parse_cpu_sets(s: &str) -> Result<Vec<u32>> {
             if end < start {
                 bail!("Invalid CPU range: {t}");
             }
+            if end > MAX_CPU_INDEX || (end - start) as usize >= MAX_TOTAL_CPUS {
+                bail!("CPU range too large or out of bounds: {t} (max index {MAX_CPU_INDEX})");
+            }
             for i in start..=end {
-                if !out.contains(&i) {
+                if seen.insert(i) {
+                    if out.len() >= MAX_TOTAL_CPUS {
+                        bail!("Too many CPU indices specified (max {MAX_TOTAL_CPUS})");
+                    }
                     out.push(i);
                 }
             }
         } else {
             let idx: u32 = t.parse().with_context(|| format!("Invalid CPU index: {t}"))?;
-            if !out.contains(&idx) {
+            if idx > MAX_CPU_INDEX {
+                bail!("CPU index out of bounds: {idx} (max {MAX_CPU_INDEX})");
+            }
+            if seen.insert(idx) {
+                if out.len() >= MAX_TOTAL_CPUS {
+                    bail!("Too many CPU indices specified (max {MAX_TOTAL_CPUS})");
+                }
                 out.push(idx);
             }
         }
@@ -944,6 +961,329 @@ pub struct DaemonSettings {
     pub anti_stutter_prev_guid: Option<String>,
     #[serde(default)]
     pub ifeo_owned_exes: Vec<String>,
+    #[serde(default)]
+    pub tray_icon: TrayIconConfig,
+    #[serde(default)]
+    pub hotkeys: HotkeySettings,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIconMode {
+    #[default]
+    Logo,
+    Number,
+    Graph,
+    Bar,
+    DualBar,
+}
+
+impl TrayIconMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Logo => "ThreadLodge logo",
+            Self::Number => "Number (0–99)",
+            Self::Graph => "Rolling graph",
+            Self::Bar => "Vertical bar",
+            Self::DualBar => "Dual bar (CPU + RAM)",
+        }
+    }
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "logo" | "default" | "icon" => Ok(Self::Logo),
+            "number" | "num" | "percent" | "pct" => Ok(Self::Number),
+            "graph" | "sparkline" | "history" | "chart" => Ok(Self::Graph),
+            "bar" | "meter" => Ok(Self::Bar),
+            "dual_bar" | "dualbar" | "dual" | "both" => Ok(Self::DualBar),
+            other => bail!("Unknown tray icon mode: {other}"),
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Logo => Self::Number,
+            Self::Number => Self::Graph,
+            Self::Graph => Self::Bar,
+            Self::Bar => Self::DualBar,
+            Self::DualBar => Self::Logo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayMetric {
+    #[default]
+    Cpu,
+    Ram,
+    CpuTemp,
+    Gpu,
+}
+
+impl TrayMetric {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU %",
+            Self::Ram => "RAM %",
+            Self::CpuTemp => "CPU Temp (°C)",
+            Self::Gpu => "GPU %",
+        }
+    }
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Ram => "RAM",
+            Self::CpuTemp => "TMP",
+            Self::Gpu => "GPU",
+        }
+    }
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "cpu" => Ok(Self::Cpu),
+            "ram" | "mem" | "memory" => Ok(Self::Ram),
+            "cpu_temp" | "temp" | "cputemp" | "thermal" => Ok(Self::CpuTemp),
+            "gpu" => Ok(Self::Gpu),
+            other => bail!("Unknown tray metric: {other}"),
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Cpu => Self::Ram,
+            Self::Ram => Self::CpuTemp,
+            Self::CpuTemp => Self::Gpu,
+            Self::Gpu => Self::Cpu,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayColorMode {
+    #[default]
+    AutoThreshold,
+    Custom,
+    MonochromeLight,
+    MonochromeDark,
+}
+
+impl TrayColorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoThreshold => "Auto (green / amber / red)",
+            Self::Custom => "Custom color",
+            Self::MonochromeLight => "White (for dark taskbar)",
+            Self::MonochromeDark => "Dark (for light taskbar)",
+        }
+    }
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "auto" | "auto_threshold" | "threshold" | "heat" => Ok(Self::AutoThreshold),
+            "custom" | "accent" | "hex" | "solid" => Ok(Self::Custom),
+            "mono_light" | "monochrome_light" | "light" | "white" => Ok(Self::MonochromeLight),
+            "mono_dark" | "monochrome_dark" | "dark" | "black" => Ok(Self::MonochromeDark),
+            other => bail!("Unknown tray color mode: {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayBgStyle {
+    #[default]
+    DarkPill,
+    Transparent,
+    LightPill,
+}
+
+impl TrayBgStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DarkPill => "Dark pill",
+            Self::Transparent => "Transparent",
+            Self::LightPill => "Light pill",
+        }
+    }
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "dark_pill" | "dark" | "pill" => Ok(Self::DarkPill),
+            "transparent" | "clear" | "none" => Ok(Self::Transparent),
+            "light_pill" | "light" => Ok(Self::LightPill),
+            other => bail!("Unknown tray background style: {other}"),
+        }
+    }
+}
+
+fn default_tray_hex() -> String {
+    "#4DA3FF".into()
+}
+fn default_tray_warn() -> u8 {
+    60
+}
+fn default_tray_crit() -> u8 {
+    85
+}
+fn default_tray_refresh_ms() -> u64 {
+    1000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrayIconConfig {
+    #[serde(default)]
+    pub mode: TrayIconMode,
+    #[serde(default)]
+    pub metric: TrayMetric,
+    #[serde(default)]
+    pub color_mode: TrayColorMode,
+    #[serde(default = "default_tray_hex")]
+    pub custom_color: String,
+    #[serde(default)]
+    pub bg_style: TrayBgStyle,
+    #[serde(default = "default_tray_warn")]
+    pub warn_threshold: u8,
+    #[serde(default = "default_tray_crit")]
+    pub crit_threshold: u8,
+    #[serde(default = "default_tray_refresh_ms")]
+    pub refresh_ms: u64,
+}
+
+impl Default for TrayIconConfig {
+    fn default() -> Self {
+        Self {
+            mode: TrayIconMode::Logo,
+            metric: TrayMetric::Cpu,
+            color_mode: TrayColorMode::AutoThreshold,
+            custom_color: default_tray_hex(),
+            bg_style: TrayBgStyle::DarkPill,
+            warn_threshold: default_tray_warn(),
+            crit_threshold: default_tray_crit(),
+            refresh_ms: default_tray_refresh_ms(),
+        }
+    }
+}
+
+/// Unified action identifier shared by optional global hotkeys, IPC, and CLI triggers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAction {
+    ToggleWindow,
+    ShowWindow,
+    HideWindow,
+    ToggleGuard,
+    ToggleGameMode,
+    ToggleProBalance,
+    ApplyNow,
+    TrimNow,
+    ReloadConfig,
+    CycleTrayMode,
+    CycleTrayMetric,
+}
+
+impl AppAction {
+    pub const ALL: &'static [AppAction] = &[
+        AppAction::ToggleWindow,
+        AppAction::ShowWindow,
+        AppAction::HideWindow,
+        AppAction::ToggleGuard,
+        AppAction::ToggleGameMode,
+        AppAction::ToggleProBalance,
+        AppAction::ApplyNow,
+        AppAction::TrimNow,
+        AppAction::ReloadConfig,
+        AppAction::CycleTrayMode,
+        AppAction::CycleTrayMetric,
+    ];
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::ToggleWindow => "toggle_window",
+            Self::ShowWindow => "show_window",
+            Self::HideWindow => "hide_window",
+            Self::ToggleGuard => "toggle_guard",
+            Self::ToggleGameMode => "toggle_game_mode",
+            Self::ToggleProBalance => "toggle_probalance",
+            Self::ApplyNow => "apply_now",
+            Self::TrimNow => "trim_now",
+            Self::ReloadConfig => "reload_config",
+            Self::CycleTrayMode => "cycle_tray_mode",
+            Self::CycleTrayMetric => "cycle_tray_metric",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToggleWindow => "Show / Hide window",
+            Self::ShowWindow => "Show window",
+            Self::HideWindow => "Hide to tray",
+            Self::ToggleGuard => "Toggle Guard",
+            Self::ToggleGameMode => "Toggle Game Mode",
+            Self::ToggleProBalance => "Toggle ProBalance",
+            Self::ApplyNow => "Apply rules now",
+            Self::TrimNow => "Trim background RAM",
+            Self::ReloadConfig => "Reload config from disk",
+            Self::CycleTrayMode => "Cycle tray icon mode",
+            Self::CycleTrayMetric => "Cycle tray metric",
+        }
+    }
+
+    pub fn parse_loose(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "toggle" | "toggle_window" | "show_hide" => Ok(Self::ToggleWindow),
+            "show" | "show_window" | "focus" => Ok(Self::ShowWindow),
+            "hide" | "hide_window" | "minimize" => Ok(Self::HideWindow),
+            "toggle_guard" | "guard" => Ok(Self::ToggleGuard),
+            "toggle_game" | "toggle_game_mode" | "game_mode" | "gamemode" => {
+                Ok(Self::ToggleGameMode)
+            }
+            "toggle_probalance" | "probalance" | "pb" => Ok(Self::ToggleProBalance),
+            "apply" | "apply_now" => Ok(Self::ApplyNow),
+            "trim" | "trim_now" | "clean_ram" => Ok(Self::TrimNow),
+            "reload" | "reload_config" => Ok(Self::ReloadConfig),
+            "cycle_tray_mode" | "next_tray_mode" => Ok(Self::CycleTrayMode),
+            "cycle_tray_metric" | "next_tray_metric" => Ok(Self::CycleTrayMetric),
+            other => bail!("Unknown action: {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub combo: String,
+    pub action: AppAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeySettings {
+    #[serde(default = "default_hotkey_bindings")]
+    pub bindings: Vec<HotkeyBinding>,
+}
+
+fn default_hotkey_bindings() -> Vec<HotkeyBinding> {
+    vec![
+        HotkeyBinding {
+            combo: "Ctrl+Shift+T".into(),
+            action: AppAction::ToggleWindow,
+            enabled: true,
+        },
+        HotkeyBinding {
+            combo: "Ctrl+Shift+M".into(),
+            action: AppAction::ToggleGuard,
+            enabled: true,
+        },
+        HotkeyBinding {
+            combo: "Ctrl+Shift+G".into(),
+            action: AppAction::ToggleGameMode,
+            enabled: true,
+        },
+    ]
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            bindings: default_hotkey_bindings(),
+        }
+    }
 }
 
 fn default_thrash_pages() -> f64 {
@@ -1016,6 +1356,8 @@ impl Default for DaemonSettings {
             anti_stutter_owned_guid: None,
             anti_stutter_prev_guid: None,
             ifeo_owned_exes: Vec::new(),
+            tray_icon: TrayIconConfig::default(),
+            hotkeys: HotkeySettings::default(),
         }
     }
 }
@@ -1087,7 +1429,132 @@ pub fn log_path() -> PathBuf {
     app_data_dir().join("threadlodge.log")
 }
 
-pub fn load_config() -> Result<Config> {
+pub fn config_lock_path() -> PathBuf {
+    app_data_dir().join("config.json.lock")
+}
+
+/// Returns a lightweight revision token (length, mtime nanos) to detect external config edits.
+pub fn config_revision() -> Option<(u64, u128)> {
+    let meta = fs::metadata(config_path()).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+#[cfg(windows)]
+pub fn with_config_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    let lock_path = config_lock_path();
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open lock file {}", lock_path.display()))?;
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    };
+    let handle = file.as_raw_handle() as *mut c_void;
+    if unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut ov) } == 0 {
+        bail!("Failed to acquire config lock: {}", std::io::Error::last_os_error());
+    }
+    let res = f();
+    unsafe {
+        let _ = UnlockFileEx(handle, 0, 1, 0, &mut ov);
+    }
+    res
+}
+
+#[cfg(not(windows))]
+pub fn with_config_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = path.with_file_name(format!("{fname}.{pid}.{seq}.{nanos}.tmp"));
+    let write_res = fs::write(&tmp, data);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("Failed to write {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("Failed to replace {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Atomically loads, mutates, and saves `config.json` under an exclusive cross-process lock.
+pub fn update_config<R>(f: impl FnOnce(&mut Config) -> Result<R>) -> Result<(Config, R)> {
+    with_config_lock(|| {
+        let mut cfg = load_config_unlocked()?;
+        let res = f(&mut cfg)?;
+        save_config_unlocked(&mut cfg)?;
+        Ok((cfg, res))
+    })
+}
+
+fn load_config_unlocked() -> Result<Config> {
     let path = config_path();
     if !path.exists() {
         return Ok(Config::default());
@@ -1099,17 +1566,32 @@ pub fn load_config() -> Result<Config> {
     Ok(cfg)
 }
 
-pub fn save_config(cfg: &mut Config) -> Result<PathBuf> {
+fn save_config_unlocked(cfg: &mut Config) -> Result<PathBuf> {
     cfg.updated_at = Utc::now();
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_string_pretty(cfg)?;
-    fs::write(&tmp, data).with_context(|| format!("Failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("Failed to replace {}", path.display()))?;
+    atomic_write_file(&path, data.as_bytes())?;
     Ok(path)
+}
+
+pub fn load_config() -> Result<Config> {
+    load_config_unlocked()
+}
+
+/// Saves `cfg` only if the on-disk revision still matches `expected_rev`, checked
+/// atomically while holding the cross-process config lock.
+pub fn save_config_if_revision(
+    cfg: &mut Config,
+    expected_rev: Option<(u64, u128)>,
+) -> Result<(PathBuf, Option<(u64, u128)>)> {
+    with_config_lock(|| {
+        let cur_rev = config_revision();
+        if cur_rev != expected_rev {
+            bail!("Config changed on disk externally — reload before saving");
+        }
+        let path = save_config_unlocked(cfg)?;
+        Ok((path, config_revision()))
+    })
 }
 
 pub fn export_backup(label: Option<&str>) -> Result<PathBuf> {
@@ -1130,9 +1612,14 @@ pub fn export_backup(label: Option<&str>) -> Result<PathBuf> {
             }
         })
         .unwrap_or_default();
-    let out = dir.join(format!("backup_{ts}{suffix}.json"));
+    let mut out = dir.join(format!("backup_{ts}{suffix}.json"));
+    let mut attempt = 1u32;
+    while out.exists() {
+        out = dir.join(format!("backup_{ts}_{attempt}{suffix}.json"));
+        attempt += 1;
+    }
     let data = serde_json::to_string_pretty(&cfg)?;
-    fs::write(&out, data)?;
+    atomic_write_file(&out, data.as_bytes())?;
     Ok(out)
 }
 
@@ -1197,8 +1684,15 @@ pub fn restore_backup(path_or_name: &str) -> Result<Config> {
         .with_context(|| format!("Backup not found or unreadable: {}", path.display()))?;
     let mut cfg: Config = serde_json::from_str(&raw)
         .with_context(|| format!("Invalid backup JSON: {}", path.display()))?;
-    let _ = export_backup(Some("pre_restore"));
-    save_config(&mut cfg)?;
+    // Require safety backup + replacement inside one exclusive config transaction.
+    with_config_lock(|| {
+        if config_path().exists() {
+            export_backup(Some("pre_restore"))
+                .context("Failed to create safety backup before restore")?;
+        }
+        save_config_unlocked(&mut cfg)?;
+        Ok(())
+    })?;
     Ok(cfg)
 }
 
@@ -1911,37 +2405,32 @@ pub fn import_rules_from_str(
         ImportSource::Auto => "pre_import",
     };
     let backup_path = export_backup(Some(backup_label))?;
-    let mut cfg = if replace {
-        let existing = load_config().unwrap_or_default();
-        Config {
-            settings: existing.settings,
-            rules: Vec::new(),
-            ..Config::default()
-        }
-    } else {
-        load_config()?
-    };
-
     let mut imported = 0usize;
     let mut skipped_disabled = 0usize;
-    for mut r in parsed {
-        if !r.enabled && !include_disabled {
-            skipped_disabled += 1;
-            continue;
+    with_config_lock(|| {
+        let mut cfg = load_config_unlocked()?;
+        if replace {
+            cfg.rules.clear();
         }
-        r.process_name = normalize_proc_name(&r.process_name);
-        if r.process_name.is_empty() {
-            continue;
+        for mut r in parsed {
+            if !r.enabled && !include_disabled {
+                skipped_disabled += 1;
+                continue;
+            }
+            r.process_name = normalize_proc_name(&r.process_name);
+            if r.process_name.is_empty() {
+                continue;
+            }
+            if r.id.trim().is_empty() {
+                r.id = make_rule_id(&r.process_name);
+            }
+            r.updated_at = Utc::now();
+            upsert_rule(&mut cfg.rules, r);
+            imported += 1;
         }
-        if r.id.trim().is_empty() {
-            r.id = make_rule_id(&r.process_name);
-        }
-        r.updated_at = Utc::now();
-        upsert_rule(&mut cfg.rules, r);
-        imported += 1;
-    }
-
-    save_config(&mut cfg)?;
+        save_config_unlocked(&mut cfg)?;
+        Ok(())
+    })?;
     Ok(ImportSummary {
         source: source_label.to_string(),
         format_detected: resolved.label().to_string(),

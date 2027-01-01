@@ -1,16 +1,11 @@
+use crate::config::{AppAction, HotkeyBinding};
+use anyhow::{Result, bail};
 use std::sync::mpsc::Receiver;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotkeyAction {
-    ToggleWindow,
-    ToggleGuard,
-    ToggleGameMode,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct HotkeyStartStatus {
-    pub registered: Vec<&'static str>,
-    pub failed: Vec<&'static str>,
+    pub registered: Vec<String>,
+    pub failed: Vec<String>,
 }
 
 impl HotkeyStartStatus {
@@ -19,13 +14,12 @@ impl HotkeyStartStatus {
     }
 
     pub fn summary(&self) -> String {
-        if self.registered.is_empty() {
-            format!("Global hotkeys failed (in use): {}", self.failed.join(", "))
+        if self.registered.is_empty() && self.failed.is_empty() {
+            "Global hotkeys: no enabled bindings".into()
+        } else if self.registered.is_empty() {
+            format!("Global hotkeys failed (in use / invalid): {}", self.failed.join(", "))
         } else if self.failed.is_empty() {
-            format!(
-                "Global hotkeys active: {}",
-                self.registered.join(", ")
-            )
+            format!("Global hotkeys active: {}", self.registered.join(", "))
         } else {
             format!(
                 "Global hotkeys partial ({}/{} active; failed: {})",
@@ -37,25 +31,90 @@ impl HotkeyStartStatus {
     }
 }
 
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+
+/// Parse a human-readable hotkey combo like `Ctrl+Shift+T`, `Alt+F9`, `Ctrl+Alt+Win+G`.
+pub fn parse_hotkey_combo(combo: &str) -> Result<(u32, u32)> {
+    let mut mods = MOD_NOREPEAT;
+    let mut key: Option<u32> = None;
+    for raw in combo.split('+') {
+        let tok = raw.trim().to_ascii_uppercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "ALT" | "MENU" => mods |= MOD_ALT,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "SUPER" | "META" => mods |= MOD_WIN,
+            other => {
+                if key.is_some() {
+                    bail!("Multiple primary keys in hotkey '{combo}'");
+                }
+                let vk = parse_vk(other)?;
+                key = Some(vk);
+            }
+        }
+    }
+    let Some(vk) = key else {
+        bail!("Missing key in hotkey '{combo}'");
+    };
+    if (mods & !MOD_NOREPEAT) == 0 {
+        bail!("Global hotkey '{combo}' must include at least one modifier (Ctrl, Alt, Shift, or Win)");
+    }
+    Ok((mods, vk))
+}
+
+fn parse_vk(k: &str) -> Result<u32> {
+    if k.len() == 1 {
+        let b = k.as_bytes()[0];
+        if b.is_ascii_alphanumeric() {
+            return Ok(b as u32);
+        }
+    }
+    if let Some(num) = k.strip_prefix('F')
+        && let Ok(n) = num.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Ok(0x70 + (n - 1));
+    }
+    match k {
+        "SPACE" => Ok(0x20),
+        "ENTER" | "RETURN" => Ok(0x0D),
+        "TAB" => Ok(0x09),
+        "ESC" | "ESCAPE" => Ok(0x1B),
+        "HOME" => Ok(0x24),
+        "END" => Ok(0x23),
+        "PGUP" | "PAGEUP" => Ok(0x21),
+        "PGDN" | "PAGEDOWN" => Ok(0x22),
+        "INS" | "INSERT" => Ok(0x2D),
+        "DEL" | "DELETE" => Ok(0x2E),
+        "UP" => Ok(0x26),
+        "DOWN" => Ok(0x28),
+        "LEFT" => Ok(0x25),
+        "RIGHT" => Ok(0x27),
+        "PAUSE" => Ok(0x13),
+        other => bail!("Unsupported hotkey key '{other}'"),
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    const MOD_CONTROL: u32 = 0x0002;
-    const MOD_SHIFT: u32 = 0x0004;
-    const MOD_NOREPEAT: u32 = 0x4000;
     const WM_HOTKEY: u32 = 0x0312;
     const WM_QUIT: u32 = 0x0012;
     const PM_NOREMOVE: u32 = 0x0000;
-
-    const HK_TOGGLE_WINDOW: i32 = 1;
-    const HK_TOGGLE_GUARD: i32 = 2;
-    const HK_TOGGLE_GAME: i32 = 3;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -107,7 +166,7 @@ mod imp {
         thread_id: Arc<AtomicU32>,
         join: Option<JoinHandle<()>>,
         pub status: HotkeyStartStatus,
-        pub rx: Receiver<HotkeyAction>,
+        pub rx: Receiver<AppAction>,
     }
 
     impl HotkeyManager {
@@ -115,11 +174,11 @@ mod imp {
             self.alive.load(Ordering::SeqCst)
         }
 
-        /// Starts a tiny background message-loop thread listening for:
-        /// - Ctrl+Shift+T: Show/Hide ThreadLodge
-        /// - Ctrl+Shift+M: Toggle Guard
-        /// - Ctrl+Shift+G: Toggle Game Mode
-        pub fn start(wake: impl Fn() + Send + 'static) -> Self {
+        /// Starts an optional background message-loop thread listening for configured global hotkeys.
+        pub fn start_with_bindings(
+            bindings: Vec<HotkeyBinding>,
+            wake: impl Fn() + Send + 'static,
+        ) -> Self {
             let (tx, rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::sync_channel::<(u32, HotkeyStartStatus)>(1);
             let stop = Arc::new(AtomicBool::new(false));
@@ -129,74 +188,72 @@ mod imp {
             let alive_bg = alive.clone();
             let tid_bg = thread_id.clone();
 
-            let join = thread::spawn(move || {
-                // Force-create this thread's message queue before publishing tid.
-                let mut init_msg = Msg::default();
-                unsafe { PeekMessageW(&mut init_msg, 0, 0, 0, PM_NOREMOVE) };
-                let tid = unsafe { GetCurrentThreadId() };
-                tid_bg.store(tid, Ordering::SeqCst);
+            let join = thread::Builder::new()
+                .name("tl-hotkeys".into())
+                .spawn(move || {
+                    // Force-create this thread's message queue before publishing tid.
+                    let mut init_msg = Msg::default();
+                    unsafe { PeekMessageW(&mut init_msg, 0, 0, 0, PM_NOREMOVE) };
+                    let tid = unsafe { GetCurrentThreadId() };
+                    tid_bg.store(tid, Ordering::SeqCst);
 
-                let mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-                let ok_t = unsafe { RegisterHotKey(0, HK_TOGGLE_WINDOW, mods, b'T' as u32) } != 0;
-                let ok_m = unsafe { RegisterHotKey(0, HK_TOGGLE_GUARD, mods, b'M' as u32) } != 0;
-                let ok_g = unsafe { RegisterHotKey(0, HK_TOGGLE_GAME, mods, b'G' as u32) } != 0;
+                    let mut status = HotkeyStartStatus::default();
+                    let mut id_to_action: HashMap<i32, AppAction> = HashMap::new();
+                    let mut next_id = 1i32;
 
-                let mut status = HotkeyStartStatus::default();
-                for (ok, label) in [
-                    (ok_t, "Ctrl+Shift+T"),
-                    (ok_m, "Ctrl+Shift+M"),
-                    (ok_g, "Ctrl+Shift+G"),
-                ] {
-                    if ok {
-                        status.registered.push(label);
-                    } else {
-                        status.failed.push(label);
-                    }
-                }
-                let any_ok = status.any_ok();
-                let _ = ready_tx.send((tid, status));
-
-                if any_ok {
-                    let mut msg = Msg::default();
-                    while !stop_bg.load(Ordering::SeqCst) {
-                        let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
-                        if ret <= 0 {
-                            break;
-                        }
-                        if msg.message == WM_HOTKEY {
-                            let act = match msg.w_param as i32 {
-                                HK_TOGGLE_WINDOW => Some(HotkeyAction::ToggleWindow),
-                                HK_TOGGLE_GUARD => Some(HotkeyAction::ToggleGuard),
-                                HK_TOGGLE_GAME => Some(HotkeyAction::ToggleGameMode),
-                                _ => None,
-                            };
-                            if let Some(a) = act {
-                                if tx.send(a).is_err() {
-                                    break;
+                    for b in bindings.into_iter().filter(|b| b.enabled) {
+                        match parse_hotkey_combo(&b.combo) {
+                            Ok((mods, vk)) => {
+                                let id = next_id;
+                                next_id += 1;
+                                let ok = unsafe { RegisterHotKey(0, id, mods, vk) } != 0;
+                                if ok {
+                                    id_to_action.insert(id, b.action);
+                                    status.registered.push(b.combo);
+                                } else {
+                                    status.failed.push(b.combo);
                                 }
-                                wake();
+                            }
+                            Err(_) => {
+                                status.failed.push(b.combo);
                             }
                         }
                     }
-                }
 
-                if ok_t {
-                    unsafe { UnregisterHotKey(0, HK_TOGGLE_WINDOW) };
-                }
-                if ok_m {
-                    unsafe { UnregisterHotKey(0, HK_TOGGLE_GUARD) };
-                }
-                if ok_g {
-                    unsafe { UnregisterHotKey(0, HK_TOGGLE_GAME) };
-                }
-                alive_bg.store(false, Ordering::SeqCst);
-            });
+                    let any_ok = status.any_ok();
+                    let _ = ready_tx.send((tid, status));
+
+                    if any_ok {
+                        let mut msg = Msg::default();
+                        while !stop_bg.load(Ordering::SeqCst) {
+                            let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+                            if ret <= 0 {
+                                break;
+                            }
+                            if msg.message == WM_HOTKEY {
+                                let id = msg.w_param as i32;
+                                if let Some(&act) = id_to_action.get(&id) {
+                                    if tx.send(act).is_err() {
+                                        break;
+                                    }
+                                    wake();
+                                }
+                            }
+                        }
+                    }
+
+                    for id in id_to_action.keys() {
+                        unsafe { UnregisterHotKey(0, *id) };
+                    }
+                    alive_bg.store(false, Ordering::SeqCst);
+                })
+                .ok();
 
             let status = match ready_rx.recv_timeout(Duration::from_secs(2)) {
                 Ok((_tid, s)) => s,
                 Err(_) => HotkeyStartStatus {
                     registered: Vec::new(),
-                    failed: vec!["Ctrl+Shift+T", "Ctrl+Shift+M", "Ctrl+Shift+G"],
+                    failed: vec!["Hotkey worker startup timeout".into()],
                 },
             };
 
@@ -204,7 +261,7 @@ mod imp {
                 stop,
                 alive,
                 thread_id,
-                join: Some(join),
+                join,
                 status,
                 rx,
             }
@@ -215,20 +272,22 @@ mod imp {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
             let tid = self.thread_id.load(Ordering::SeqCst);
+            let mut posted_quit = false;
             if tid != 0 && self.alive.load(Ordering::SeqCst) {
                 for _ in 0..10 {
                     if !self.alive.load(Ordering::SeqCst) {
                         break;
                     }
                     if unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) } != 0 {
+                        posted_quit = true;
                         break;
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
             }
             if let Some(j) = self.join.take() {
-                // Only join if the worker actually exited or accepted WM_QUIT.
-                if !self.alive.load(Ordering::SeqCst) || tid != 0 {
+                // Join ONLY if the worker already exited or confirmed accepting WM_QUIT.
+                if !self.alive.load(Ordering::SeqCst) || posted_quit {
                     let _ = j.join();
                 }
             }
@@ -242,13 +301,16 @@ mod imp {
     use std::sync::mpsc;
     pub struct HotkeyManager {
         pub status: HotkeyStartStatus,
-        pub rx: Receiver<HotkeyAction>,
+        pub rx: Receiver<AppAction>,
     }
     impl HotkeyManager {
         pub fn is_alive(&self) -> bool {
             false
         }
-        pub fn start(_wake: impl Fn() + Send + 'static) -> Self {
+        pub fn start_with_bindings(
+            _bindings: Vec<HotkeyBinding>,
+            _wake: impl Fn() + Send + 'static,
+        ) -> Self {
             let (_tx, rx) = mpsc::channel();
             Self {
                 status: HotkeyStartStatus::default(),
@@ -259,3 +321,26 @@ mod imp {
 }
 
 pub use imp::HotkeyManager;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_hotkey_combos() {
+        let (m, vk) = parse_hotkey_combo("Ctrl+Shift+T").unwrap();
+        assert_eq!(m, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT);
+        assert_eq!(vk, b'T' as u32);
+
+        let (m2, vk2) = parse_hotkey_combo("alt + f10").unwrap();
+        assert_eq!(m2, MOD_ALT | MOD_NOREPEAT);
+        assert_eq!(vk2, 0x79);
+    }
+
+    #[test]
+    fn rejects_unmodified_or_invalid_combos() {
+        assert!(parse_hotkey_combo("T").is_err());
+        assert!(parse_hotkey_combo("Ctrl+Shift").is_err());
+        assert!(parse_hotkey_combo("Ctrl+BadKey").is_err());
+    }
+}

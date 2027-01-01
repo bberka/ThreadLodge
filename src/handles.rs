@@ -29,8 +29,9 @@ pub fn close_remote_handle(
     pid: u32,
     expected_creation_100ns: u64,
     handle_value: u64,
+    expected_object_path: Option<&str>,
 ) -> Result<()> {
-    imp::close_remote_handle(pid, expected_creation_100ns, handle_value)
+    imp::close_remote_handle(pid, expected_creation_100ns, handle_value, expected_object_path)
 }
 
 #[cfg(windows)]
@@ -182,22 +183,36 @@ mod imp {
 
     /// Runs `query_disk_handle_name` on a dedicated worker with a hard timeout so
     /// a hanging named-pipe handle never freezes the scanner forever.
+    /// Owns each duplicated handle inside the worker thread so timed-out queries never leak handles,
+    /// and bounds outstanding stalled workers to prevent unbounded thread growth.
     struct TimedNameQuerier {
         req_tx: mpsc::Sender<usize>,
         resp_rx: mpsc::Receiver<Option<(String, String)>>,
     }
 
+    static ACTIVE_STALLED_WORKERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    const MAX_STALLED_WORKERS: usize = 8;
+
     impl TimedNameQuerier {
         fn new() -> Option<Self> {
+            if ACTIVE_STALLED_WORKERS.load(std::sync::atomic::Ordering::Acquire)
+                >= MAX_STALLED_WORKERS
+            {
+                return None;
+            }
             let (req_tx, req_rx) = mpsc::channel::<usize>();
             let (resp_tx, resp_rx) = mpsc::channel::<Option<(String, String)>>();
             std::thread::Builder::new()
                 .name("tl-handle-query".into())
                 .spawn(move || {
                     while let Ok(hv) = req_rx.recv() {
-                        let res = query_disk_handle_name(hv as HANDLE);
+                        let dup = OwnedHandle(hv as HANDLE);
+                        let res = query_disk_handle_name(dup.0);
+                        drop(dup); // Always close handle even after caller timeout!
                         if resp_tx.send(res).is_err() {
-                            break;
+                            ACTIVE_STALLED_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            return;
                         }
                     }
                 })
@@ -205,10 +220,20 @@ mod imp {
             Some(Self { req_tx, resp_rx })
         }
 
-        /// Returns `Ok(res)` if worker responded in time, `Err(())` if it hung (caller should replace worker).
+        /// Transfers ownership of `dup` to the worker thread (always closed by worker).
+        /// Returns `Ok(res)` if worker responded in time, `Err(())` if it hung (caller may replace worker).
         fn query(&self, dup: HANDLE, timeout: Duration) -> Result<Option<(String, String)>, ()> {
-            self.req_tx.send(dup as usize).map_err(|_| ())?;
-            self.resp_rx.recv_timeout(timeout).map_err(|_| ())
+            if self.req_tx.send(dup as usize).is_err() {
+                unsafe { CloseHandle(dup) };
+                return Err(());
+            }
+            match self.resp_rx.recv_timeout(timeout) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    ACTIVE_STALLED_WORKERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Err(())
+                }
+            }
         }
     }
 
@@ -308,12 +333,9 @@ mod imp {
             }
             let found = if let Some(ref q) = querier {
                 match q.query(dup, Duration::from_millis(50)) {
-                    Ok(v) => {
-                        unsafe { CloseHandle(dup) };
-                        v
-                    }
+                    Ok(v) => v,
                     Err(()) => {
-                        // Worker stalled on a blocking pipe/device; drop reference to dup (worker owns it) and spawn fresh worker.
+                        // Worker stalled on a blocking pipe/device; worker owns & closes `dup` when it wakes.
                         querier = TimedNameQuerier::new();
                         None
                     }
@@ -350,6 +372,7 @@ mod imp {
         pid: u32,
         expected_creation_100ns: u64,
         handle_value: u64,
+        expected_object_path: Option<&str>,
     ) -> Result<()> {
         if pid <= 4 || pid == std::process::id() {
             bail!("Refusing to close handle in protected PID {pid}.");
@@ -369,6 +392,37 @@ mod imp {
         if expected_creation_100ns == 0 || actual_ct != expected_creation_100ns {
             bail!("PID {pid} identity changed since scan (creation time mismatch). Rescan handles.");
         }
+        // Revalidate the target handle's actual object path immediately before closing to guard against handle-value reuse.
+        if let Some(expected_path) = expected_object_path {
+            let mut probe: HANDLE = null_mut();
+            let self_proc = unsafe { GetCurrentProcess() };
+            let ok_probe = unsafe {
+                DuplicateHandle(
+                    src_proc.0,
+                    handle_value as usize as HANDLE,
+                    self_proc,
+                    &mut probe,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok_probe == 0 || probe.is_null() {
+                bail!("Handle 0x{handle_value:x} in PID {pid} is no longer accessible. Rescan handles.");
+            }
+            let current_name = TimedNameQuerier::new()
+                .and_then(|q| q.query(probe, Duration::from_millis(200)).ok())
+                .flatten();
+            let matches = current_name
+                .as_ref()
+                .is_some_and(|(full, disp)| {
+                    full.eq_ignore_ascii_case(expected_path)
+                        || disp.eq_ignore_ascii_case(expected_path)
+                });
+            if !matches {
+                bail!("Handle 0x{handle_value:x} in PID {pid} changed or could not be re-verified. Rescan handles.");
+            }
+        }
         let mut dummy: HANDLE = null_mut();
         let ok = unsafe {
             DuplicateHandle(
@@ -383,7 +437,7 @@ mod imp {
         };
         if ok == 0 {
             let err = std::io::Error::last_os_error();
-            bail!("DuplicateHandle(DUPLICATE_CLOSE_SOURCE) failed: {err}");
+            bail!("DuplicateHandle(DUPLICATE_CLOSE_SOURCE) failed (source handle state may be ambiguous — rescan): {err}");
         }
         Ok(())
     }
@@ -414,7 +468,7 @@ mod imp {
     pub fn find_handles(_: &str, _: &HashMap<u32, String>, _: usize) -> Result<Vec<HandleMatch>> {
         bail!("Only supported on Windows")
     }
-    pub fn close_remote_handle(_: u32, _: u64, _: u64) -> Result<()> {
+    pub fn close_remote_handle(_: u32, _: u64, _: u64, _: Option<&str>) -> Result<()> {
         bail!("Only supported on Windows")
     }
 }

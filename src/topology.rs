@@ -3,6 +3,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 pub struct CpuSetEntry {
     pub id: u32,
+    #[serde(default)]
+    pub group: u16,
     pub logical_index: u32,
     pub core_index: u8,
     pub llc_index: u8,
@@ -35,6 +37,7 @@ impl CpuTopology {
             let sets = (0..n)
                 .map(|i| CpuSetEntry {
                     id: i,
+                    group: 0,
                     logical_index: i,
                     core_index: i as u8,
                     llc_index: 0,
@@ -114,7 +117,7 @@ impl CpuTopology {
                 let mut seen = std::collections::HashSet::new();
                 self.sets
                     .iter()
-                    .filter(|s| seen.insert(s.core_index))
+                    .filter(|s| seen.insert((s.group, s.core_index)))
                     .collect()
             }
             CpuPreset::L3Group(g) => {
@@ -130,23 +133,24 @@ impl CpuTopology {
         let ids: Vec<u32> = chosen.iter().map(|s| s.id).collect();
         let logical: Vec<u32> = chosen.iter().map(|s| s.logical_index).collect();
         let mut mask = 0u64;
-        for &l in &logical {
-            if l < 64 {
-                mask |= 1u64 << l;
+        for s in &chosen {
+            if s.group == 0 && s.logical_index < 64 {
+                mask |= 1u64 << s.logical_index;
             }
         }
         (ids, logical, mask)
     }
 
     /// Group logical CPUs by physical core (P-cores first) so Instance Balancer avoids SMT siblings.
+    /// Preserves processor group ID so multi-group servers do not collide across groups.
     pub fn physical_core_groups(&self) -> Vec<Vec<u32>> {
-        let mut by_core: std::collections::BTreeMap<(u8, u8), Vec<u32>> =
+        let mut by_core: std::collections::BTreeMap<(u8, u16, u8), Vec<u32>> =
             std::collections::BTreeMap::new();
         for s in &self.sets {
             // Sort highest efficiency class first via reverse key.
             let rev_eff = u8::MAX.saturating_sub(s.efficiency_class);
             by_core
-                .entry((rev_eff, s.core_index))
+                .entry((rev_eff, s.group, s.core_index))
                 .or_default()
                 .push(s.logical_index);
         }
@@ -196,6 +200,7 @@ fn detect_windows() -> CpuTopology {
                 // +18 EfficiencyClass (u8), +19 AllFlags (u8, bit 0 == Parked)
                 if entry_type == 0 {
                     let id = u32::from_le_bytes(buf[offset + 8..offset + 12].try_into().unwrap());
+                    let group = u16::from_le_bytes(buf[offset + 12..offset + 14].try_into().unwrap());
                     let logical_index = buf[offset + 14] as u32;
                     let core_index = buf[offset + 15];
                     let llc_index = buf[offset + 16];
@@ -203,6 +208,7 @@ fn detect_windows() -> CpuTopology {
                     let parked = (buf[offset + 19] & 0x01) != 0;
                     sets.push(CpuSetEntry {
                         id,
+                        group,
                         logical_index,
                         core_index,
                         llc_index,
@@ -216,29 +222,29 @@ fn detect_windows() -> CpuTopology {
     }
 
     let logical_cpus = sets.len() as u32;
-    let mut phys_cores: HashSet<u8> = HashSet::new();
+    let mut phys_cores: HashSet<(u16, u8)> = HashSet::new();
     let mut eff_classes: HashSet<u8> = HashSet::new();
     let mut llcs: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
     for s in &sets {
-        phys_cores.insert(s.core_index);
+        phys_cores.insert((s.group, s.core_index));
         eff_classes.insert(s.efficiency_class);
         llcs.insert(s.llc_index);
     }
     let is_hybrid = eff_classes.len() > 1;
     let max_eff = sets.iter().map(|s| s.efficiency_class).max().unwrap_or(0);
-    let mut p_cores: HashSet<u8> = HashSet::new();
-    let mut e_cores: HashSet<u8> = HashSet::new();
+    let mut p_cores: HashSet<(u16, u8)> = HashSet::new();
+    let mut e_cores: HashSet<(u16, u8)> = HashSet::new();
     for s in &sets {
         if !is_hybrid || s.efficiency_class == max_eff {
-            p_cores.insert(s.core_index);
+            p_cores.insert((s.group, s.core_index));
         } else {
-            e_cores.insert(s.core_index);
+            e_cores.insert((s.group, s.core_index));
         }
     }
 
     CpuTopology {
-        logical_cpus: logical_cpus.max(1),
-        physical_cores: (phys_cores.len() as u32).max(1),
+        logical_cpus,
+        physical_cores: phys_cores.len() as u32,
         p_core_count: p_cores.len() as u32,
         e_core_count: e_cores.len() as u32,
         is_hybrid,
@@ -260,6 +266,7 @@ mod tests {
                 let l = core as u32 * 2 + t;
                 sets.push(CpuSetEntry {
                     id: 100 + l,
+                    group: 0,
                     logical_index: l,
                     core_index: core,
                     llc_index: 0,
@@ -273,6 +280,7 @@ mod tests {
             let l = 4 + e as u32;
             sets.push(CpuSetEntry {
                 id: 100 + l,
+                group: 0,
                 logical_index: l,
                 core_index: 2 + e,
                 llc_index: 0,

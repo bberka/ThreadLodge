@@ -13,6 +13,7 @@ mod icons;
 mod ifeo;
 mod inspector;
 mod interrupts;
+mod ipc;
 mod network;
 mod power;
 mod runtime;
@@ -21,6 +22,8 @@ mod services;
 mod startup;
 mod telemetry;
 mod topology;
+mod tray_host;
+mod tray_render;
 mod tweaks;
 mod updater;
 mod win;
@@ -29,10 +32,11 @@ use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use config::{
-    CpuPreset, GpuPreference, GpuPriority, ImportSource, IoPriority, MemoryPriority, PresetKind,
-    PriorityClass, Rule, apply_preset, config_path, default_threadpilot_rules_path, export_backup,
-    import_rules, import_threadpilot_rules, list_backups, load_config, make_rule_id,
-    normalize_proc_name, parse_cpu_sets, restore_backup, save_config,
+    AppAction, CpuPreset, GpuPreference, GpuPriority, ImportSource, IoPriority, MemoryPriority,
+    PresetKind, PriorityClass, Rule, TrayBgStyle, TrayColorMode, TrayIconMode, TrayMetric,
+    apply_preset, config_path, default_threadpilot_rules_path, export_backup, import_rules,
+    import_threadpilot_rules, list_backups, load_config, make_rule_id, normalize_proc_name,
+    parse_cpu_sets, restore_backup, update_config,
 };
 use engine::{append_log_bounded, apply_pass};
 use power::{list_power_plans, set_active_plan};
@@ -67,9 +71,12 @@ enum Commands {
         /// Start with the background guard loop enabled.
         #[arg(long)]
         guard: bool,
-        /// Start minimized to the system tray.
+        /// Start minimized to the system tray (uses ultra-lightweight tray host with zero OpenGL spin).
         #[arg(long)]
         minimized: bool,
+        /// Internal: launch only the visible UI window under an active tray host.
+        #[arg(long, hide = true)]
+        ui_child: bool,
     },
     /// Show ThreadLodge status, memory footprint, and rule summary.
     Status,
@@ -190,6 +197,66 @@ enum Commands {
     Preset {
         name: String,
     },
+    /// Show the running ThreadLodge window via IPC.
+    Show,
+    /// Hide the running ThreadLodge window to the system tray via IPC.
+    Hide,
+    /// Toggle visibility of the running ThreadLodge window via IPC.
+    Toggle,
+    /// Trigger an action on the running ThreadLodge instance via IPC (ideal for AHK / scripts).
+    Trigger {
+        /// Action: toggle_window, show_window, hide_window, toggle_guard, toggle_game_mode,
+        /// toggle_probalance, apply_now, trim_now, reload_config, cycle_tray_mode, cycle_tray_metric.
+        action: String,
+    },
+    /// Communicate directly with the running ThreadLodge instance over named-pipe IPC.
+    Ipc {
+        #[command(subcommand)]
+        action: IpcAction,
+    },
+    /// Configure the dynamic tray icon (mode, metric, color, background) and push live via IPC.
+    Tray {
+        /// Mode: logo, number, graph, bar, dual_bar.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Metric: cpu, ram, cpu_temp, gpu.
+        #[arg(long)]
+        metric: Option<String>,
+        /// Color mode: auto_threshold, custom, mono_light, mono_dark.
+        #[arg(long)]
+        color_mode: Option<String>,
+        /// Custom hex color (e.g. #4DA3FF).
+        #[arg(long)]
+        color: Option<String>,
+        /// Background style: dark_pill, transparent, light_pill.
+        #[arg(long)]
+        bg: Option<String>,
+        /// Refresh interval in milliseconds (500..=10000).
+        #[arg(long)]
+        refresh_ms: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum IpcAction {
+    /// Ping the running instance.
+    Ping,
+    /// Query live status from the running instance.
+    Status,
+    /// Ask the running instance to reload config.json.
+    Reload,
+    /// Enable or pause Guard/Auto-Apply on the running instance.
+    Guard {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Enable or disable manual Game Mode on the running instance.
+    GameMode {
+        #[arg(action = clap::ArgAction::Set)]
+        active: bool,
+    },
+    /// Ask the running instance to exit cleanly.
+    Quit,
 }
 
 #[derive(Subcommand)]
@@ -276,6 +343,8 @@ enum RulesAction {
         keep_awake: Option<bool>,
         #[arg(long)]
         pinned: Option<bool>,
+        #[arg(long)]
+        executable_path: Option<String>,
         #[arg(long)]
         watchdog: Option<bool>,
         #[arg(long)]
@@ -366,10 +435,23 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Gui {
         guard: true,
         minimized: false,
+        ui_child: false,
     }) {
-        Commands::Gui { guard, minimized } => {
-            let cfg = load_config().unwrap_or_default();
-            gui::run_gui(guard, minimized || cfg.settings.start_minimized)?;
+        Commands::Gui {
+            guard,
+            minimized,
+            ui_child,
+        } => {
+            if ui_child {
+                gui::run_gui_child()?;
+            } else {
+                let cfg = load_config().unwrap_or_default();
+                if minimized || cfg.settings.start_minimized {
+                    tray_host::run_tray_host(guard)?;
+                } else {
+                    gui::run_gui(guard, false)?;
+                }
+            }
         }
         Commands::Status => {
             let cfg = load_config()?;
@@ -413,14 +495,30 @@ fn main() -> Result<()> {
             }
         }
         Commands::Ps { filter, top, sort } => {
-            let mut procs = list_processes(true);
+            let sort_key = sort.trim().to_ascii_lowercase();
+            if !matches!(sort_key.as_str(), "mem" | "priv" | "ws" | "cpu" | "threads" | "name") {
+                bail!("Unknown --sort key '{sort}'. Expected: cpu, mem, ws, threads, or name.");
+            }
+            let mut procs = if sort_key == "cpu" {
+                let mut tracker = crate::runtime::CpuTracker::default();
+                let mut first = list_processes(false);
+                tracker.update(&mut first);
+                thread::sleep(Duration::from_millis(250));
+                let mut second = list_processes(true);
+                tracker.update(&mut second);
+                second
+            } else {
+                list_processes(true)
+            };
             if let Some(f) = filter {
                 let fl = f.to_ascii_lowercase();
                 procs.retain(|p| {
                     p.normalized_name.contains(&fl) || p.name.to_ascii_lowercase().contains(&fl)
                 });
             }
-            match sort.as_str() {
+            match sort_key.as_str() {
+                "cpu" => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
+                "ws" => procs.sort_by(|a, b| b.working_set_mb.total_cmp(&a.working_set_mb)),
                 "threads" => procs.sort_by(|a, b| b.threads.cmp(&a.threads)),
                 "name" => procs.sort_by(|a, b| a.normalized_name.cmp(&b.normalized_name)),
                 _ => procs.sort_by(|a, b| b.private_mb.total_cmp(&a.private_mb)),
@@ -429,11 +527,14 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&procs)?);
             } else {
-                println!("{:<8} {:>9} {:>9} {:>7}  {}", "PID", "PRIV(MB)", "WS(MB)", "THREADS", "NAME");
+                println!(
+                    "{:<8} {:>6} {:>9} {:>9} {:>7}  {}",
+                    "PID", "CPU%", "PRIV(MB)", "WS(MB)", "THREADS", "NAME"
+                );
                 for p in procs {
                     println!(
-                        "{:<8} {:>9.1} {:>9.1} {:>7}  {}",
-                        p.pid, p.private_mb, p.working_set_mb, p.threads, p.name
+                        "{:<8} {:>6.1} {:>9.1} {:>9.1} {:>7}  {}",
+                        p.pid, p.cpu_pct, p.private_mb, p.working_set_mb, p.threads, p.name
                     );
                 }
             }
@@ -501,13 +602,19 @@ fn main() -> Result<()> {
                 inherit_children,
                 keep_awake,
                 pinned,
+                executable_path,
                 watchdog,
                 watchdog_args,
                 disallowed,
                 description,
             } => {
                 let norm = normalize_proc_name(&process_name);
-                let mut cfg = load_config()?;
+                let exe_clean = executable_path
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if watchdog.unwrap_or(false) && exe_clean.is_none() {
+                    bail!("--watchdog true requires --executable-path <path> so ThreadLodge knows what binary to relaunch.");
+                }
                 let prio = match priority {
                     Some(s) => Some(PriorityClass::parse_loose(&s)?),
                     None => None,
@@ -544,7 +651,7 @@ fn main() -> Result<()> {
                     id: make_rule_id(&norm),
                     name: name.unwrap_or_else(|| format!("{norm} rule")),
                     process_name: norm.clone(),
-                    executable_path: None,
+                    executable_path: exe_clean,
                     enabled: true,
                     priority: prio,
                     affinity_mask: aff,
@@ -578,16 +685,26 @@ fn main() -> Result<()> {
                     description,
                     updated_at: Utc::now(),
                 };
-                if let Some(slot) = cfg
-                    .rules
-                    .iter_mut()
-                    .find(|r| r.normalized_process_name() == norm && r.executable_path.is_none())
-                {
-                    *slot = rule.clone();
-                } else {
-                    cfg.rules.push(rule.clone());
-                }
-                save_config(&mut cfg)?;
+                let rule_clone = rule.clone();
+                update_config(|cfg| {
+                    let rule_exe = rule_clone
+                        .executable_path
+                        .as_deref()
+                        .map(|s| s.to_ascii_lowercase());
+                    if let Some(slot) = cfg.rules.iter_mut().find(|r| {
+                        r.normalized_process_name() == norm
+                            && r.executable_path
+                                .as_deref()
+                                .map(|s| s.to_ascii_lowercase())
+                                == rule_exe
+                    }) {
+                        *slot = rule_clone.clone();
+                    } else {
+                        cfg.rules.push(rule_clone.clone());
+                    }
+                    Ok(())
+                })?;
+                ipc::notify_reload_if_running();
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rule)?);
                 } else {
@@ -598,12 +715,13 @@ fn main() -> Result<()> {
             RulesAction::Disable { target } => set_rule_state(&target, false, cli.json)?,
             RulesAction::Remove { target } => {
                 let norm = normalize_proc_name(&target);
-                let mut cfg = load_config()?;
-                let before = cfg.rules.len();
-                cfg.rules
-                    .retain(|r| r.id != target && r.normalized_process_name() != norm);
-                let removed = before - cfg.rules.len();
-                save_config(&mut cfg)?;
+                let (_, removed) = update_config(|cfg| {
+                    let before = cfg.rules.len();
+                    cfg.rules
+                        .retain(|r| r.id != target && r.normalized_process_name() != norm);
+                    Ok(before - cfg.rules.len())
+                })?;
+                ipc::notify_reload_if_running();
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&json!({ "removed": removed }))?);
                 } else {
@@ -612,6 +730,15 @@ fn main() -> Result<()> {
             }
         },
         Commands::Apply { dry_run } => {
+            // Serialize live Apply through the running host when present to prevent concurrent mutations.
+            if !dry_run
+                && let Ok(resp) = ipc::send_request(&ipc::IpcRequest::Action {
+                    action: AppAction::ApplyNow,
+                })
+            {
+                print_ipc_resp(&resp, cli.json)?;
+                return Ok(());
+            }
             let cfg = load_config()?;
             let report = apply_pass(&cfg, dry_run, None);
             if cli.json {
@@ -644,6 +771,16 @@ fn main() -> Result<()> {
             }
         }
         Commands::Daemon { interval_ms, once } => {
+            let _single = if once {
+                None
+            } else {
+                match ipc::acquire_single_instance() {
+                    Some(g) => Some(g),
+                    None => bail!(
+                        "Another ThreadLodge instance (GUI/tray/daemon) is already running — refusing to start overlapping daemon."
+                    ),
+                }
+            };
             let mut cfg = load_config()?;
             let poll = Duration::from_millis(interval_ms.unwrap_or(cfg.settings.poll_interval_ms));
             let mut rt = RuntimeEngine::default();
@@ -869,9 +1006,11 @@ fn main() -> Result<()> {
             }
         }
         Commands::KeepAwake { enabled } => {
-            let mut cfg = load_config()?;
-            cfg.settings.keep_awake = enabled;
-            save_config(&mut cfg)?;
+            update_config(|cfg| {
+                cfg.settings.keep_awake = enabled;
+                Ok(())
+            })?;
+            ipc::notify_reload_if_running();
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&json!({ "keep_awake": enabled }))?);
             } else {
@@ -879,14 +1018,16 @@ fn main() -> Result<()> {
             }
         }
         Commands::GameMode { enabled, active } => {
-            let mut cfg = load_config()?;
-            if let Some(e) = enabled {
-                cfg.game_mode.enabled = e;
-            }
-            if let Some(a) = active {
-                cfg.game_mode.manual_active = a;
-            }
-            save_config(&mut cfg)?;
+            let (cfg, _) = update_config(|cfg| {
+                if let Some(e) = enabled {
+                    cfg.game_mode.enabled = e;
+                }
+                if let Some(a) = active {
+                    cfg.game_mode.manual_active = a;
+                }
+                Ok(())
+            })?;
+            ipc::notify_reload_if_running();
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&cfg.game_mode)?);
             } else {
@@ -913,16 +1054,28 @@ fn main() -> Result<()> {
                 }
             }
             ProbalanceAction::Enable => {
-                let mut cfg = load_config()?;
-                cfg.probalance.enabled = true;
-                save_config(&mut cfg)?;
-                println!("ProBalance enabled.");
+                update_config(|cfg| {
+                    cfg.probalance.enabled = true;
+                    Ok(())
+                })?;
+                ipc::notify_reload_if_running();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "enabled": true }))?);
+                } else {
+                    println!("ProBalance enabled.");
+                }
             }
             ProbalanceAction::Disable => {
-                let mut cfg = load_config()?;
-                cfg.probalance.enabled = false;
-                save_config(&mut cfg)?;
-                println!("ProBalance disabled.");
+                update_config(|cfg| {
+                    cfg.probalance.enabled = false;
+                    Ok(())
+                })?;
+                ipc::notify_reload_if_running();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "enabled": false }))?);
+                } else {
+                    println!("ProBalance disabled.");
+                }
             }
             ProbalanceAction::Events { limit } => {
                 let mut events = load_events();
@@ -1019,11 +1172,19 @@ fn main() -> Result<()> {
             UsageAction::Clean { all } => {
                 if all {
                     clear_usage_log()?;
-                    println!("Cleared usage telemetry log.");
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&json!({ "cleared": true }))?);
+                    } else {
+                        println!("Cleared usage telemetry log.");
+                    }
                 } else {
                     let cfg = load_config()?;
                     let removed = prune_usage_log(cfg.telemetry.max_bytes, cfg.telemetry.retention_hours)?;
-                    println!("Pruned {removed} old/excess sample(s).");
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&json!({ "removed": removed }))?);
+                    } else {
+                        println!("Pruned {removed} old/excess sample(s).");
+                    }
                 }
             }
         },
@@ -1055,10 +1216,22 @@ fn main() -> Result<()> {
         }
         Commands::Uninstall => {
             let st = autostart::uninstall_app()?;
+            let admin_left = autostart::admin_status();
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "uninstall": st,
+                        "admin_task_remaining": admin_left.enabled,
+                        "remove_admin_command": if admin_left.enabled { Some("schtasks /Delete /TN \"ThreadLodge\" /F") } else { None },
+                    }))?
+                );
             } else {
                 println!("Unregistered ThreadLodge from Windows.");
+                if admin_left.enabled {
+                    println!("  Note: elevated Scheduled Task 'ThreadLodge' still exists.");
+                    println!("        Remove it as Admin with: schtasks /Delete /TN \"ThreadLodge\" /F");
+                }
                 println!("  Exe remains at: {} (delete manually if desired)", st.exe_path);
             }
         }
@@ -1129,17 +1302,139 @@ fn main() -> Result<()> {
         }
         Commands::Preset { name } => {
             let kind = PresetKind::parse_loose(&name)?;
-            let mut cfg = load_config()?;
-            let label = apply_preset(&mut cfg, kind);
-            save_config(&mut cfg)?;
+            let (_, label) = update_config(|cfg| Ok(apply_preset(cfg, kind)))?;
+            ipc::notify_reload_if_running();
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&json!({ "preset": label }))?);
             } else {
                 println!("Applied preset: {label}");
             }
         }
+        Commands::Show => {
+            let resp = ipc::send_request(&ipc::IpcRequest::Action {
+                action: AppAction::ShowWindow,
+            })?;
+            print_ipc_resp(&resp, cli.json)?;
+        }
+        Commands::Hide => {
+            let resp = ipc::send_request(&ipc::IpcRequest::Action {
+                action: AppAction::HideWindow,
+            })?;
+            print_ipc_resp(&resp, cli.json)?;
+        }
+        Commands::Toggle => {
+            let resp = ipc::send_request(&ipc::IpcRequest::Action {
+                action: AppAction::ToggleWindow,
+            })?;
+            print_ipc_resp(&resp, cli.json)?;
+        }
+        Commands::Trigger { action } => {
+            let act = AppAction::parse_loose(&action)?;
+            let resp = ipc::send_request(&ipc::IpcRequest::Action { action: act })?;
+            print_ipc_resp(&resp, cli.json)?;
+        }
+        Commands::Ipc { action } => {
+            let req = match action {
+                IpcAction::Ping => ipc::IpcRequest::Ping,
+                IpcAction::Status => ipc::IpcRequest::Status,
+                IpcAction::Reload => ipc::IpcRequest::ReloadConfig,
+                IpcAction::Guard { enabled } => ipc::IpcRequest::SetGuard { enabled },
+                IpcAction::GameMode { active } => ipc::IpcRequest::SetGameMode { active },
+                IpcAction::Quit => ipc::IpcRequest::Quit,
+            };
+            let resp = ipc::send_request(&req)?;
+            print_ipc_resp(&resp, cli.json)?;
+        }
+        Commands::Tray {
+            mode,
+            metric,
+            color_mode,
+            color,
+            bg,
+            refresh_ms,
+        } => {
+            let mode_p = mode.as_deref().map(TrayIconMode::parse_loose).transpose()?;
+            let metric_p = metric.as_deref().map(TrayMetric::parse_loose).transpose()?;
+            let color_mode_p = color_mode
+                .as_deref()
+                .map(TrayColorMode::parse_loose)
+                .transpose()?;
+            let bg_p = bg.as_deref().map(TrayBgStyle::parse_loose).transpose()?;
+            let (cfg, _) = update_config(|cfg| {
+                if let Some(m) = mode_p {
+                    cfg.settings.tray_icon.mode = m;
+                }
+                if let Some(mt) = metric_p {
+                    cfg.settings.tray_icon.metric = mt;
+                }
+                if let Some(cm) = color_mode_p {
+                    cfg.settings.tray_icon.color_mode = cm;
+                }
+                if let Some(ref c) = color {
+                    cfg.settings.tray_icon.custom_color = c.trim().to_string();
+                }
+                if let Some(b) = bg_p {
+                    cfg.settings.tray_icon.bg_style = b;
+                }
+                if let Some(ms) = refresh_ms {
+                    cfg.settings.tray_icon.refresh_ms = ms.clamp(500, 10_000);
+                }
+                Ok(())
+            })?;
+            let live_pushed = ipc::send_request(&ipc::IpcRequest::SetTray {
+                mode: mode_p,
+                metric: metric_p,
+                color_mode: color_mode_p,
+                custom_color: color,
+                bg_style: bg_p,
+            })
+            .is_ok();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "tray_icon": cfg.settings.tray_icon,
+                        "live_updated": live_pushed,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Tray icon: {} | metric={} | color={:?} | bg={:?}{}",
+                    cfg.settings.tray_icon.mode.label(),
+                    cfg.settings.tray_icon.metric.label(),
+                    cfg.settings.tray_icon.color_mode,
+                    cfg.settings.tray_icon.bg_style,
+                    if live_pushed { " (updated live)" } else { " (saved)" }
+                );
+            }
+        }
     }
 
+    Ok(())
+}
+
+fn print_ipc_resp(resp: &ipc::IpcResponse, as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+    } else if let Some(ref st) = resp.status {
+        println!(
+            "ThreadLodge v{} (PID {}) | guard={} | pb={} | game={} | cpu={:.1}% | ram={}% | tray={:?}/{:?}",
+            st.version,
+            st.pid,
+            st.guard_enabled,
+            st.probalance_enabled,
+            st.game_mode_active,
+            st.cpu_pct,
+            st.ram_pct,
+            st.tray_mode,
+            st.tray_metric
+        );
+    } else {
+        println!("{}", resp.message);
+    }
+    if !resp.ok {
+        bail!("{}", resp.message);
+    }
     Ok(())
 }
 
@@ -1157,16 +1452,18 @@ fn resolve_pids(target: &str) -> Vec<u32> {
 
 fn set_rule_state(target: &str, enabled: bool, as_json: bool) -> Result<()> {
     let norm = normalize_proc_name(target);
-    let mut cfg = load_config()?;
-    let mut updated = 0usize;
-    for r in &mut cfg.rules {
-        if r.id == target || r.normalized_process_name() == norm {
-            r.enabled = enabled;
-            r.updated_at = Utc::now();
-            updated += 1;
+    let (_, updated) = update_config(|cfg| {
+        let mut count = 0usize;
+        for r in &mut cfg.rules {
+            if r.id == target || r.normalized_process_name() == norm {
+                r.enabled = enabled;
+                r.updated_at = Utc::now();
+                count += 1;
+            }
         }
-    }
-    save_config(&mut cfg)?;
+        Ok(count)
+    })?;
+    ipc::notify_reload_if_running();
     if as_json {
         println!(
             "{}",

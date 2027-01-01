@@ -16,6 +16,8 @@ pub struct EtwProcessMonitor {
     running: Arc<AtomicBool>,
     note: String,
     #[cfg(windows)]
+    session_name: String,
+    #[cfg(windows)]
     trace_handle: u64,
     #[cfg(windows)]
     worker: Option<std::thread::JoinHandle<()>>,
@@ -59,7 +61,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
 
-    const SESSION_NAME: &str = "ThreadLodgeKernelProcETW";
+    const SESSION_PREFIX: &str = "ThreadLodgeKernelProcETW";
     const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
     const EVENT_TRACE_REAL_TIME_MODE: u32 = 0x0000_0100;
     const EVENT_TRACE_CONTROL_STOP: u32 = 1;
@@ -310,16 +312,18 @@ mod imp {
 
     pub fn start() -> EtwProcessMonitor {
         let running = Arc::new(AtomicBool::new(false));
+        let session_name = format!("{SESSION_PREFIX}-{}", std::process::id());
         if !crate::win::is_elevated() {
             return EtwProcessMonitor {
                 running,
                 note: "Polling mode (run as Admin to enable ETW kernel events)".into(),
+                session_name,
                 trace_handle: INVALID_PROCESSTRACE_HANDLE,
                 worker: None,
             };
         }
 
-        let name_w = wide(SESSION_NAME);
+        let name_w = wide(&session_name);
         let mut prop_buf = build_props(&name_w);
         let mut session_handle: u64 = 0;
 
@@ -351,6 +355,7 @@ mod imp {
             return EtwProcessMonitor {
                 running,
                 note,
+                session_name,
                 trace_handle: INVALID_PROCESSTRACE_HANDLE,
                 worker: None,
             };
@@ -373,12 +378,13 @@ mod imp {
             return EtwProcessMonitor {
                 running,
                 note: format!("Polling mode (EnableTraceEx2 error {en_rc})"),
+                session_name,
                 trace_handle: INVALID_PROCESSTRACE_HANDLE,
                 worker: None,
             };
         }
 
-        let mut logger_w = wide(SESSION_NAME);
+        let mut logger_w = wide(&session_name);
         let mut logfile: EventTraceLogfileW = unsafe { std::mem::zeroed() };
         logfile.logger_name = logger_w.as_mut_ptr();
         logfile.process_trace_mode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
@@ -391,6 +397,7 @@ mod imp {
             return EtwProcessMonitor {
                 running,
                 note: "Polling mode (OpenTraceW failed)".into(),
+                session_name,
                 trace_handle: INVALID_PROCESSTRACE_HANDLE,
                 worker: None,
             };
@@ -410,6 +417,7 @@ mod imp {
                 EtwProcessMonitor {
                     running,
                     note: "ETW Kernel-Process active".into(),
+                    session_name,
                     trace_handle,
                     worker: Some(worker),
                 }
@@ -422,6 +430,7 @@ mod imp {
                 EtwProcessMonitor {
                     running,
                     note: format!("Polling mode (ETW thread spawn failed: {e})"),
+                    session_name,
                     trace_handle: INVALID_PROCESSTRACE_HANDLE,
                     worker: None,
                 }
@@ -431,7 +440,7 @@ mod imp {
 
     pub fn stop(m: &mut EtwProcessMonitor) {
         if m.trace_handle != INVALID_PROCESSTRACE_HANDLE {
-            let name_w = wide(SESSION_NAME);
+            let name_w = wide(&m.session_name);
             stop_session(0, &name_w);
             unsafe {
                 let _ = CloseTrace(m.trace_handle);
