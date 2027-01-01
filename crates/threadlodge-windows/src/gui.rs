@@ -424,6 +424,7 @@ struct ThreadLodgeApp {
     tray: Option<TrayHandle>,
     extra: crate::gui_extra::ExtraUiState,
     icon_cache: crate::icons::IconCache,
+    scroll_cfg: (u32, u32, Instant),
 }
 
 #[derive(Clone)]
@@ -2353,6 +2354,10 @@ impl ThreadLodgeApp {
             tray,
             extra,
             icon_cache: crate::icons::IconCache::new(),
+            scroll_cfg: {
+                let (l, c) = query_win_wheel_scroll();
+                (l, c, Instant::now())
+            },
         }
     }
 
@@ -2810,6 +2815,32 @@ impl ThreadLodgeApp {
 }
 
 impl eframe::App for ThreadLodgeApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let has_line_wheel = raw_input.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    ..
+                }
+            )
+        });
+        if !has_line_wheel {
+            return;
+        }
+        if self.scroll_cfg.2.elapsed() >= Duration::from_secs(2) {
+            let (l, c) = query_win_wheel_scroll();
+            self.scroll_cfg = (l, c, Instant::now());
+        }
+        let line_speed = ctx.options(|o| o.line_scroll_speed);
+        scale_win_mouse_wheel_events(
+            &mut raw_input.events,
+            self.scroll_cfg.0,
+            self.scroll_cfg.1,
+            line_speed,
+        );
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.heartbeat_stop.store(true, Ordering::Relaxed);
         // Drop IPC server and hotkeys before shutdown restoration.
@@ -7776,9 +7807,167 @@ pub fn run_gui(start_guard: bool, start_minimized: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn query_win_wheel_scroll() -> (u32, u32) {
+    const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+    const SPI_GETWHEELSCROLLCHARS: u32 = 0x006C;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut core::ffi::c_void,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+    let mut lines: u32 = 3;
+    let mut chars: u32 = 3;
+    unsafe {
+        let ok_l = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&mut lines as *mut u32).cast(),
+            0,
+        );
+        if ok_l == 0 {
+            lines = 3;
+        }
+        let ok_c = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLCHARS,
+            0,
+            (&mut chars as *mut u32).cast(),
+            0,
+        );
+        if ok_c == 0 {
+            chars = 3;
+        }
+    }
+    (lines, chars)
+}
+
+#[cfg(not(windows))]
+fn query_win_wheel_scroll() -> (u32, u32) {
+    (3, 3)
+}
+
+/// Scales `winit`'s raw notched `MouseWheelUnit::Line` events (which ignore Windows
+/// `SPI_GETWHEELSCROLLLINES` / `SPI_GETWHEELSCROLLCHARS`) to match the user's Windows
+/// mouse-wheel configuration while leaving touchpad `Point` and Ctrl+Wheel zoom events untouched.
+fn scale_win_mouse_wheel_events(
+    events: &mut [egui::Event],
+    wheel_lines: u32,
+    wheel_chars: u32,
+    egui_line_scroll_speed: f32,
+) {
+    const PX_PER_WIN_LINE: f32 = 32.0; // ~1 table row (34px), close to Chromium's 33.3px/line on Windows
+    const PX_PER_WIN_CHAR: f32 = 12.0;
+    let ls = if egui_line_scroll_speed.is_finite() && egui_line_scroll_speed > 0.0 {
+        egui_line_scroll_speed
+    } else {
+        40.0
+    };
+    let h_scale = (wheel_chars.min(100) as f32 * PX_PER_WIN_CHAR) / ls;
+    let v_scale = if wheel_lines == u32::MAX {
+        1.0
+    } else {
+        (wheel_lines.min(100) as f32 * PX_PER_WIN_LINE) / ls
+    };
+
+    for ev in events.iter_mut() {
+        if let egui::Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+        } = ev
+        {
+            if *unit != egui::MouseWheelUnit::Line {
+                continue;
+            }
+            if modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
+                continue;
+            }
+            if wheel_lines == u32::MAX && delta.y != 0.0 && delta.x == 0.0 {
+                *unit = egui::MouseWheelUnit::Page;
+            } else {
+                delta.x *= h_scale;
+                delta.y *= v_scale;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod modal_bounds_tests {
-    use super::normalize_modal_bounds;
+    use super::{normalize_modal_bounds, scale_win_mouse_wheel_events};
+    use eframe::egui;
+
+    #[test]
+    fn scale_wheel_respects_lines_chars_page_and_zoom() {
+        let mut evs = vec![
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(1.0, 0.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+            // Ctrl+wheel zoom must stay untouched
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                modifiers: egui::Modifiers::CTRL,
+            },
+            // Touchpad Point events must stay untouched
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -6.5),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        scale_win_mouse_wheel_events(&mut evs, 5, 3, 40.0);
+        match evs[0] {
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                assert_eq!(unit, egui::MouseWheelUnit::Line);
+                assert!((delta.y * 40.0 - -160.0).abs() < 0.01);
+            }
+            _ => panic!("expected MouseWheel"),
+        }
+        match evs[1] {
+            egui::Event::MouseWheel { delta, .. } => {
+                assert!((delta.x * 40.0 - 36.0).abs() < 0.01);
+            }
+            _ => panic!("expected MouseWheel"),
+        }
+        match evs[2] {
+            egui::Event::MouseWheel { delta, .. } => assert_eq!(delta.y, 1.0),
+            _ => panic!("expected MouseWheel"),
+        }
+        match evs[3] {
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                assert_eq!(unit, egui::MouseWheelUnit::Point);
+                assert_eq!(delta.y, -6.5);
+            }
+            _ => panic!("expected MouseWheel"),
+        }
+
+        // WHEEL_PAGESCROLL (u32::MAX) converts pure vertical wheel ticks to Page
+        let mut page_ev = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: egui::Modifiers::NONE,
+        }];
+        scale_win_mouse_wheel_events(&mut page_ev, u32::MAX, 3, 40.0);
+        match page_ev[0] {
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                assert_eq!(unit, egui::MouseWheelUnit::Page);
+                assert_eq!(delta.y, -1.0);
+            }
+            _ => panic!("expected MouseWheel"),
+        }
+    }
 
     #[test]
     fn modal_bounds_never_panic_for_all_dialog_heights() {
