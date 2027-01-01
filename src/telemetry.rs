@@ -143,7 +143,7 @@ pub fn build_sample(
     game: bool,
     top_n: usize,
 ) -> UsageSample {
-    let total_cpu: f64 = procs.iter().map(|p| p.cpu_pct).sum::<f64>().clamp(0.0, 100.0);
+    let total_cpu = crate::runtime::total_cpu_pct(procs);
     let total_mem_mb: f64 = procs.iter().map(|p| p.private_mb).sum();
     let fg = fg_pid.and_then(|pid| {
         procs

@@ -112,6 +112,16 @@ pub struct CpuTracker {
     logical_cpus: u32,
 }
 
+/// Sums active CPU usage across non-idle processes (excludes PID 0 System Idle Process).
+pub fn total_cpu_pct(procs: &[ProcessEntry]) -> f64 {
+    procs
+        .iter()
+        .filter(|p| p.pid != 0)
+        .map(|p| p.cpu_pct)
+        .sum::<f64>()
+        .clamp(0.0, 100.0)
+}
+
 impl CpuTracker {
     pub fn update(&mut self, procs: &mut [ProcessEntry]) {
         let now = Instant::now();
@@ -126,6 +136,13 @@ impl CpuTracker {
 
         let mut next = HashMap::with_capacity(procs.len());
         for p in procs.iter_mut() {
+            // PID 0 is Windows System Idle Process; exclude it from CPU usage tracking.
+            if p.pid == 0 {
+                p.cpu_pct = 0.0;
+                p.page_faults_per_s = 0.0;
+                p.io_mb_s = 0.0;
+                continue;
+            }
             if p.creation_time_100ns != 0 {
                 if elapsed_secs > 0.0
                     && let Some(&(prev_ct, prev_ku, prev_pf, prev_io)) = self.prev.get(&p.pid)
@@ -446,7 +463,7 @@ impl ProBalanceState {
         }
 
         // Pressure gate: avoid placebo restraint churn when the CPU is mostly idle.
-        let total_cpu: f64 = procs.iter().map(|p| p.cpu_pct).sum::<f64>().clamp(0.0, 100.0);
+        let total_cpu = total_cpu_pct(procs);
         if mode != SchedulerMode::Gaming && total_cpu < pb.min_total_cpu_pct {
             self.high_counts.clear();
             return actions;
@@ -1639,6 +1656,54 @@ mod tests {
         assert!(procs[0].cpu_pct > 20.0 && procs[0].cpu_pct <= 26.0);
         assert!(procs[0].page_faults_per_s > 80.0);
         assert!(procs[0].io_mb_s > 0.8);
+    }
+
+    #[test]
+    fn pid_zero_idle_process_excluded_from_cpu() {
+        let mut tracker = CpuTracker {
+            prev: HashMap::new(),
+            last_sample: Some(Instant::now() - Duration::from_secs(1)),
+            logical_cpus: 4,
+        };
+        let idle = ProcessEntry {
+            pid: 0,
+            parent_pid: 0,
+            name: "[System Process]".into(),
+            normalized_name: "[system process]".into(),
+            window_title: None,
+            exe_path: None,
+            threads: 4,
+            handles: 0,
+            working_set_mb: 0.0,
+            private_mb: 0.0,
+            creation_time_100ns: 12345,
+            kernel_user_time_100ns: 30_000_000,
+            page_faults: 50,
+            io_bytes: 0,
+            cpu_pct: 88.0,
+            page_faults_per_s: 12.0,
+            io_mb_s: 1.0,
+            gpu_pct: 0.0,
+            gpu_vram_mb: 0.0,
+            gpu_shared_mb: 0.0,
+        };
+        let mut work = idle.clone();
+        work.pid = 42;
+        work.name = "work.exe".into();
+        work.normalized_name = "work".into();
+        work.kernel_user_time_100ns = 4_000_000;
+        work.cpu_pct = 0.0;
+        let mut procs = vec![idle, work];
+        tracker.prev.insert(0, (12345, 0, 0, 0));
+        tracker.prev.insert(42, (12345, 0, 0, 0));
+        tracker.update(&mut procs);
+        assert_eq!(procs[0].cpu_pct, 0.0);
+        assert_eq!(procs[0].page_faults_per_s, 0.0);
+        assert_eq!(procs[0].io_mb_s, 0.0);
+        assert!(procs[1].cpu_pct > 8.0 && procs[1].cpu_pct <= 12.0);
+        // Even if a caller supplies a synthetic non-zero cpu_pct for PID 0, total_cpu_pct excludes it.
+        procs[0].cpu_pct = 90.0;
+        assert!((total_cpu_pct(&procs) - procs[1].cpu_pct).abs() < 1e-6);
     }
 
     #[test]

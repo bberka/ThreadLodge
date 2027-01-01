@@ -2339,12 +2339,7 @@ impl ThreadLodgeApp {
     }
 
     fn record_history(&mut self) {
-        let total_cpu: f32 = self
-            .procs
-            .iter()
-            .map(|p| p.cpu_pct as f32)
-            .sum::<f32>()
-            .clamp(0.0, 100.0);
+        let total_cpu = crate::runtime::total_cpu_pct(&self.procs) as f32;
         let total_mem_gb: f32 =
             (self.procs.iter().map(|p| p.private_mb).sum::<f64>() / 1024.0) as f32;
         self.cpu_history.push_back(total_cpu);

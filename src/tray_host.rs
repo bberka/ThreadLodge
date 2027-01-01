@@ -694,9 +694,9 @@ mod imp {
                 let ram = memory_status().load_pct as f32;
                 let cpu: f32 = if !guard_enabled && cfg.settings.tray_icon.mode != TrayIconMode::Logo {
                     procs = rt.snapshot_with_cpu();
-                    procs.iter().map(|p| p.cpu_pct as f32).sum::<f32>().clamp(0.0, 100.0)
+                    crate::runtime::total_cpu_pct(&procs) as f32
                 } else {
-                    procs.iter().map(|p| p.cpu_pct as f32).sum::<f32>().clamp(0.0, 100.0)
+                    crate::runtime::total_cpu_pct(&procs) as f32
                 };
                 let (temp, gpu) = if matches!(
                     cfg.settings.tray_icon.metric,
