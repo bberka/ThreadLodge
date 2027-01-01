@@ -32,6 +32,7 @@ pub struct ProcessInspection {
     pub note: Option<String>,
 }
 
+#[allow(dead_code)]
 pub fn sha256_bytes_hex(bytes: &[u8]) -> Option<String> {
     imp::sha256_bytes_hex(bytes)
 }
@@ -168,6 +169,7 @@ mod imp {
         s
     }
 
+    #[allow(dead_code)]
     pub fn sha256_bytes_hex(bytes: &[u8]) -> Option<String> {
         let alg_name = wide("SHA256");
         let mut alg: *mut c_void = null_mut();

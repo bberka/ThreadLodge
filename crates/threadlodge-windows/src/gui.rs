@@ -1904,7 +1904,7 @@ pub(crate) enum BgResult {
     InspectDone(crate::inspector::ProcessInspection),
     HandlesDone(Result<Vec<crate::handles::HandleMatch>, String>),
     UpdateCheckDone(Result<crate::updater::UpdateInfo, String>),
-    UpdateStageDone(Result<String, String>),
+    UpdateStageDone(Result<(std::path::PathBuf, String), String>),
     NetLoaded(Vec<crate::network::NetConnection>),
     ServicesLoaded(Result<Vec<crate::services::ServiceEntry>, String>),
     PciLoaded(Vec<crate::interrupts::PciInterruptDevice>),
@@ -2943,7 +2943,13 @@ impl eframe::App for ThreadLodgeApp {
                 BgResult::UpdateStageDone(res) => {
                     self.extra.update_busy = false;
                     match res {
-                        Ok(msg) => {
+                        Ok((path, sha)) => {
+                            let msg = format!(
+                                "Staged verified update at {} (SHA-256: {}...)",
+                                path.display(),
+                                &sha[..sha.len().min(12)]
+                            );
+                            self.extra.staged_update_path = Some(path);
                             self.extra.update_status = msg.clone();
                             self.status_line = msg;
                         }
@@ -7528,6 +7534,7 @@ impl ThreadLodgeApp {
                         if let Some(info) = self.extra.update_info.clone()
                             && info.update_available
                             && info.exe_download_url.is_some()
+                            && self.extra.staged_update_path.is_none()
                             && !self.extra.update_busy
                             && primary_btn(ui, "Download & Verify")
                         {
@@ -7537,6 +7544,23 @@ impl ThreadLodgeApp {
                                 self.bg_tx.clone(),
                                 ui.ctx(),
                             );
+                        }
+                        if let Some(staged) = self.extra.staged_update_path.clone()
+                            && !self.extra.update_busy
+                            && primary_btn(ui, "Install & Restart")
+                        {
+                            match crate::updater::apply_staged_update_and_relaunch(&staged) {
+                                Ok(()) => {
+                                    self.extra.update_status = "Installing update & restarting...".into();
+                                    self.quitting = true;
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                Err(e) => {
+                                    let msg = format!("Update install failed: {e}");
+                                    self.extra.update_status = msg.clone();
+                                    self.status_line = msg;
+                                }
+                            }
                         }
                         if secondary_btn(ui, "Open Releases") {
                             let _ = open_uri("https://github.com/bberka/ThreadLodge/releases");

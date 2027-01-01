@@ -118,6 +118,18 @@ enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
+    /// Check GitHub Releases for updates, verify SHA-256, and optionally install & restart.
+    Update {
+        /// Check only (default if --apply is not passed).
+        #[arg(long)]
+        check: bool,
+        /// Download, verify SHA-256, swap the binary, and relaunch ThreadLodge.
+        #[arg(long)]
+        apply: bool,
+        /// Include prerelease GitHub releases.
+        #[arg(long)]
+        prerelease: bool,
+    },
     /// Import rules from ThreadPilot JSON, Process Lasso INI, ThreadLodge JSON/Backup, or CSV.
     Import {
         /// Source format: auto, threadpilot, process-lasso, json, csv.
@@ -889,6 +901,54 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Update {
+            check: _,
+            apply,
+            prerelease,
+        } => {
+            let info = updater::check_latest_release(prerelease)?;
+            if !apply {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                } else if info.update_available {
+                    println!(
+                        "Update available: v{} -> v{} ({})",
+                        info.current_version, info.latest_version, info.html_url
+                    );
+                } else {
+                    println!("ThreadLodge v{} is up to date.", info.current_version);
+                }
+                return Ok(());
+            }
+            if !info.update_available {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "updated": false, "info": info }))?);
+                } else {
+                    println!("Already on latest version (v{}).", info.current_version);
+                }
+                return Ok(());
+            }
+            let (staged, sha) = updater::stage_verified_update_path(&info)?;
+            let _ = ipc::send_request(&ipc::IpcRequest::Quit);
+            updater::apply_staged_update_and_relaunch(&staged)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "updated": true,
+                        "version": info.latest_version,
+                        "sha256": sha,
+                        "staged_path": staged,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Verified v{} (SHA-256: {}...). Swapping binary and restarting ThreadLodge...",
+                    info.latest_version,
+                    &sha[..sha.len().min(12)]
+                );
+            }
+        }
         Commands::Autostart { action } => {
             let st = match action {
                 AutostartAction::Status => autostart::status(),

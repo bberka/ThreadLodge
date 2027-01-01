@@ -13,6 +13,7 @@ use crate::runtime::RuntimeEngine;
 use crate::sensors::sample_once;
 use crate::services::{list_services, set_unit_running};
 use crate::topology::CpuTopology;
+use crate::updater::{UpdateInfo, check_latest_release, download_verify_and_install};
 use anyhow::Result;
 use chrono::Utc;
 use eframe::egui::{
@@ -149,6 +150,8 @@ struct ThreadLodgeLinuxApp {
     quit_flag: Arc<AtomicBool>,
     ipc_server: Option<IpcServer>,
     tray_tex: Option<egui::TextureHandle>,
+    update_info: Option<UpdateInfo>,
+    update_status: String,
     _single: Option<crate::ipc::SingleInstanceGuard>,
 }
 
@@ -217,6 +220,8 @@ impl ThreadLodgeLinuxApp {
             quit_flag,
             ipc_server,
             tray_tex: None,
+            update_info: None,
+            update_status: String::new(),
             _single,
         }
     }
@@ -804,6 +809,44 @@ impl ThreadLodgeLinuxApp {
                     }
                 }
             });
+        });
+        ui.add_space(10.0);
+        fluent_card(ui, |ui| {
+            ui.label(RichText::new(format!("Updates (v{})", env!("CARGO_PKG_VERSION"))).strong().color(TEXT_PRIMARY));
+            ui.horizontal(|ui| {
+                if ui.button("Check for Updates").clicked() {
+                    match check_latest_release(self.cfg.settings.include_prerelease_updates) {
+                        Ok(info) => {
+                            self.update_status = if info.update_available {
+                                format!("Update available: v{} -> v{}", info.current_version, info.latest_version)
+                            } else {
+                                format!("Up to date (v{})", info.current_version)
+                            };
+                            self.update_info = Some(info);
+                        }
+                        Err(e) => self.update_status = format!("Update check failed: {e}"),
+                    }
+                }
+                if let Some(info) = self.update_info.clone()
+                    && info.update_available
+                    && ui.add(egui::Button::new("Download & Install").fill(ACCENT_BTN)).clicked()
+                {
+                    match download_verify_and_install(&info) {
+                        Ok((path, sha)) => {
+                            self.update_status = format!(
+                                "Installed v{} at {} (SHA-256: {}...) — restart GUI to switch.",
+                                info.latest_version,
+                                path.display(),
+                                &sha[..sha.len().min(12)]
+                            );
+                        }
+                        Err(e) => self.update_status = format!("Install failed: {e}"),
+                    }
+                }
+            });
+            if !self.update_status.is_empty() {
+                ui.label(RichText::new(&self.update_status).color(ACCENT_BLUE));
+            }
         });
         ui.add_space(10.0);
         fluent_card(ui, |ui| {

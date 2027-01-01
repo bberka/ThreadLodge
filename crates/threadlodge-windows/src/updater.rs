@@ -3,79 +3,29 @@
 //! host allowlisting, HTTPS-only redirect policy, and atomic staging.
 
 use anyhow::{Result, bail};
+use std::path::{Path, PathBuf};
 pub use threadlodge_core::updater_common::{
-    UpdateInfo, sanitize_version_tag, split_https_url, verify_sha256_for_asset,
+    UpdateInfo, parse_github_release, sanitize_version_tag, sha256_bytes_hex, split_https_url,
+    verify_sha256_for_asset,
 };
+#[cfg(test)]
+pub use threadlodge_core::updater_common::is_newer_version;
 
 pub fn check_latest_release(include_prerelease: bool) -> Result<UpdateInfo> {
     let body = http_get_bytes(
         "api.github.com",
         "/repos/bberka/ThreadLodge/releases?per_page=10",
     )?;
-    let releases: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    let picked = releases
-        .into_iter()
-        .find(|r| include_prerelease || !r.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false))
-        .ok_or_else(|| anyhow::anyhow!("No matching GitHub releases found."))?;
-
-    let tag = picked
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let latest = sanitize_version_tag(&tag)?;
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let html_url = picked
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/bberka/ThreadLodge/releases")
-        .to_string();
-    let prerelease = picked
-        .get("prerelease")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let notes_preview = picked
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .lines()
-        .take(6)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let mut exe_name = None;
-    let mut exe_url = None;
-    let mut sha_url = None;
-    if let Some(assets) = picked.get("assets").and_then(|v| v.as_array()) {
-        for a in assets {
-            let raw_name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let lower = raw_name.to_ascii_lowercase();
-            let dl = a.get("browser_download_url").and_then(|v| v.as_str());
-            if lower.contains("threadlodge") && lower.ends_with(".exe") && exe_url.is_none() {
-                exe_name = Some(raw_name.to_string());
-                exe_url = dl.map(String::from);
-            } else if lower == "sha256sums.txt" {
-                sha_url = dl.map(String::from);
-            }
-        }
-    }
-
-    let update_available = is_newer_version(&latest, &current);
-    Ok(UpdateInfo {
-        current_version: current,
-        latest_version: latest,
-        tag_name: tag,
-        html_url,
-        exe_name,
-        exe_download_url: exe_url,
-        sha256_url: sha_url,
-        prerelease,
-        update_available,
-        notes_preview,
-    })
+    parse_github_release(
+        &body,
+        env!("CARGO_PKG_VERSION"),
+        include_prerelease,
+        |lower| lower.contains("threadlodge") && lower.ends_with(".exe"),
+        "SHA256SUMS.txt",
+    )
 }
 
-pub fn stage_verified_update(info: &UpdateInfo) -> Result<String> {
+pub fn stage_verified_update_path(info: &UpdateInfo) -> Result<(PathBuf, String)> {
     let exe_url = info
         .exe_download_url
         .as_deref()
@@ -97,8 +47,7 @@ pub fn stage_verified_update(info: &UpdateInfo) -> Result<String> {
 
     let (host, path) = split_https_url(exe_url)?;
     let exe_bytes = http_get_bytes(&host, &path)?;
-    let actual_sha = crate::inspector::sha256_bytes_hex(&exe_bytes)
-        .ok_or_else(|| anyhow::anyhow!("Failed to compute SHA-256 of downloaded update."))?;
+    let actual_sha = sha256_bytes_hex(&exe_bytes);
 
     if !verify_sha256_for_asset(&sums, exe_name, &actual_sha) {
         bail!("SHA-256 mismatch for '{exe_name}' (got {actual_sha}). Update discarded.");
@@ -113,6 +62,12 @@ pub fn stage_verified_update(info: &UpdateInfo) -> Result<String> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
+    Ok((out_path, actual_sha))
+}
+
+#[allow(dead_code)]
+pub fn stage_verified_update(info: &UpdateInfo) -> Result<String> {
+    let (out_path, actual_sha) = stage_verified_update_path(info)?;
     Ok(format!(
         "Staged verified update at {} (SHA-256: {}...)",
         out_path.display(),
@@ -120,46 +75,51 @@ pub fn stage_verified_update(info: &UpdateInfo) -> Result<String> {
     ))
 }
 
-pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> ((u32, u32, u32), Option<String>) {
-        let s = s.trim().trim_start_matches('v');
-        let (core, pre) = match s.split_once('-') {
-            Some((c, p)) => (c, Some(p.to_string())),
-            None => (s, None),
-        };
-        let mut parts = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-        let triple = (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        );
-        (triple, pre)
-    };
-    let (lt, lp) = parse(latest);
-    let (ct, cp) = parse(current);
-    match lt.cmp(&ct) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => match (lp, cp) {
-            (None, Some(_)) => true,  // final release > prerelease of same version
-            (Some(_), None) => false, // prerelease < final release
-            (Some(a), Some(b)) => compare_prerelease(&a, &b) == std::cmp::Ordering::Greater,
-            (None, None) => false,
-        },
+/// Spawns a detached PowerShell helper that waits for the current process to exit,
+/// atomically swaps the verified staged binary into `current_exe`, and relaunches ThreadLodge.
+/// Paths are passed via environment variables (no command-line string interpolation).
+#[cfg(windows)]
+pub fn apply_staged_update_and_relaunch(staged_path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let updates_dir = crate::config::app_data_dir()
+        .join("updates")
+        .canonicalize()?;
+    let staged = staged_path.canonicalize()?;
+    if !staged.starts_with(&updates_dir) || !staged.is_file() {
+        bail!("Refusing to install unverified update outside {}", updates_dir.display());
     }
+    let current = std::env::current_exe()?.canonicalize()?;
+    let use_task = crate::autostart::admin_status().enabled;
+    let pid = std::process::id().to_string();
+
+    let script = "\
+$old = $env:TL_OLD; $new = $env:TL_NEW; $pidNum = [int]$env:TL_PID; \
+try { Wait-Process -Id $pidNum -Timeout 20 -ErrorAction SilentlyContinue } catch {}; \
+Start-Sleep -Milliseconds 350; \
+$bak = \"$old.$pidNum.bak\"; \
+if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }; \
+Move-Item -LiteralPath $old -Destination $bak -Force; \
+try { Copy-Item -LiteralPath $new -Destination $old -Force } catch { Move-Item -LiteralPath $bak -Destination $old -Force; exit 1 }; \
+if ($env:TL_USE_TASK -eq '1') { Start-ScheduledTask -TaskName 'ThreadLodge' -ErrorAction SilentlyContinue } \
+else { Start-Process -FilePath $old -ArgumentList 'gui --guard --minimized' }";
+
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .env("TL_OLD", &current)
+        .env("TL_NEW", &staged)
+        .env("TL_PID", &pid)
+        .env("TL_USE_TASK", if use_task { "1" } else { "0" })
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()?;
+    Ok(())
 }
 
-fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
-    for (pa, pb) in a.split('.').zip(b.split('.')) {
-        let ord = match (pa.parse::<u32>(), pb.parse::<u32>()) {
-            (Ok(na), Ok(nb)) => na.cmp(&nb),
-            _ => pa.cmp(pb),
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    a.split('.').count().cmp(&b.split('.').count())
+#[cfg(not(windows))]
+pub fn apply_staged_update_and_relaunch(_staged_path: &Path) -> Result<()> {
+    bail!("Only supported on Windows")
 }
 
 #[cfg(windows)]

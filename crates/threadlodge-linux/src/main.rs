@@ -14,6 +14,7 @@ mod runtime;
 mod sensors;
 mod services;
 mod topology;
+mod updater;
 
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -73,6 +74,15 @@ enum Commands {
     Autostart {
         #[command(subcommand)]
         action: AutostartAction,
+    },
+    /// Check GitHub Releases for updates, verify SHA-256, and optionally install & restart.
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        prerelease: bool,
     },
     Ipc {
         #[command(subcommand)]
@@ -317,6 +327,49 @@ fn main() -> Result<()> {
                 println!("Merged {n} portable rule(s) from {}", path.display());
             }
         },
+        Commands::Update {
+            check: _,
+            apply,
+            prerelease,
+        } => {
+            let info = updater::check_latest_release(prerelease)?;
+            if !apply {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                } else if info.update_available {
+                    println!(
+                        "Update available: v{} -> v{} ({})",
+                        info.current_version, info.latest_version, info.html_url
+                    );
+                } else {
+                    println!("ThreadLodge v{} is up to date.", info.current_version);
+                }
+                return Ok(());
+            }
+            if !info.update_available {
+                println!("Already on latest version (v{}).", info.current_version);
+                return Ok(());
+            }
+            let (path, sha) = updater::download_verify_and_install(&info)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "updated": true,
+                        "version": info.latest_version,
+                        "sha256": sha,
+                        "path": path,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Installed verified v{} at {} (SHA-256: {}...).",
+                    info.latest_version,
+                    path.display(),
+                    &sha[..sha.len().min(12)]
+                );
+            }
+        }
         Commands::Autostart { action } => {
             let st = match action {
                 AutostartAction::Status => autostart::status(),

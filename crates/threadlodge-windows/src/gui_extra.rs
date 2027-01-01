@@ -15,7 +15,7 @@ use crate::services::{
     ServiceEntry, ServiceStartType, list_services, set_service_start_type, start_service,
     stop_service,
 };
-use crate::updater::{UpdateInfo, check_latest_release, stage_verified_update};
+use crate::updater::{UpdateInfo, check_latest_release, stage_verified_update_path};
 use crate::win::ProcessEntry;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, RichText, Sense, Stroke, Vec2,
@@ -129,6 +129,7 @@ pub(crate) struct ExtraUiState {
     pub update_busy: bool,
     pub update_info: Option<UpdateInfo>,
     pub update_status: String,
+    pub staged_update_path: Option<std::path::PathBuf>,
 }
 
 pub(crate) fn build_pid_name_map(procs: &[ProcessEntry]) -> HashMap<u32, String> {
@@ -183,6 +184,7 @@ pub(crate) fn spawn_update_check(
     ctx: &egui::Context,
 ) {
     extra.update_busy = true;
+    extra.staged_update_path = None;
     extra.update_status = "Checking GitHub Releases...".into();
     let ctx_bg = ctx.clone();
     std::thread::spawn(move || {
@@ -202,7 +204,7 @@ pub(crate) fn spawn_update_stage(
     extra.update_status = format!("Downloading & verifying {}...", info.tag_name);
     let ctx_bg = ctx.clone();
     std::thread::spawn(move || {
-        let res = stage_verified_update(&info).map_err(|e| e.to_string());
+        let res = stage_verified_update_path(&info).map_err(|e| e.to_string());
         let _ = tx.send(BgResult::UpdateStageDone(res));
         ctx_bg.request_repaint();
     });
