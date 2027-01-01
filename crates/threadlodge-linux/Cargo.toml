@@ -14,7 +14,7 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 directories.workspace = true
-eframe = { workspace = true, features = ["x11", "wayland"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "accesskit", "x11", "wayland"] }
 serde.workspace = true
 serde_json.workspace = true
 
