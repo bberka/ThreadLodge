@@ -928,17 +928,32 @@ pub(crate) fn status_dot(ui: &mut egui::Ui, color: Color32) {
 }
 
 /// Subtle Fluent rounded pill badge matching ThreadLodge's dark palette.
+/// Custom-painted with a fixed height so it stays compact and vertically centered
+/// inside table `cell()` containers (unlike `Frame::show`, which inherits min-height).
 pub(crate) fn fluent_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let font = font_semibold(10.8);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let pad_x = 7.0_f32;
+    let width = (galley.size().x + pad_x * 2.0).ceil();
+    let height = 20.0_f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0x22);
     let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0x55);
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).font(font_semibold(10.8)).color(color));
-        });
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
 }
 
 /// Windows 11 segmented pill switcher matching INPUT_H.
