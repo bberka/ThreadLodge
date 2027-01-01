@@ -75,44 +75,135 @@ pub fn stage_verified_update(info: &UpdateInfo) -> Result<String> {
     ))
 }
 
-/// Spawns a detached PowerShell helper that waits for the current process to exit,
-/// atomically swaps the verified staged binary into `current_exe`, and relaunches ThreadLodge.
+/// Strips Windows extended-length path prefix (`\\?\`) so PowerShell cmdlets and
+/// `Start-Process` always receive standard paths (`C:\...`).
+pub fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Spawns a hidden PowerShell helper that waits for the current process (and any sibling
+/// running the same executable) to exit, swaps the verified staged binary into `current_exe`
+/// with rollback + logging to `<app_data_dir>/updates/install.log`, and relaunches ThreadLodge.
 /// Paths are passed via environment variables (no command-line string interpolation).
 #[cfg(windows)]
 pub fn apply_staged_update_and_relaunch(staged_path: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    let updates_dir = crate::config::app_data_dir()
-        .join("updates")
-        .canonicalize()?;
+    let updates_dir_raw = crate::config::app_data_dir().join("updates");
+    std::fs::create_dir_all(&updates_dir_raw)?;
+    let updates_dir = updates_dir_raw.canonicalize()?;
     let staged = staged_path.canonicalize()?;
     if !staged.starts_with(&updates_dir) || !staged.is_file() {
         bail!("Refusing to install unverified update outside {}", updates_dir.display());
     }
     let current = std::env::current_exe()?.canonicalize()?;
+    let log_path = updates_dir_raw.join("install.log");
     let use_task = crate::autostart::admin_status().enabled;
     let pid = std::process::id().to_string();
 
-    let script = "\
-$old = $env:TL_OLD; $new = $env:TL_NEW; $pidNum = [int]$env:TL_PID; \
-try { Wait-Process -Id $pidNum -Timeout 20 -ErrorAction SilentlyContinue } catch {}; \
-Start-Sleep -Milliseconds 350; \
-$bak = \"$old.$pidNum.bak\"; \
-if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }; \
-Move-Item -LiteralPath $old -Destination $bak -Force; \
-try { Copy-Item -LiteralPath $new -Destination $old -Force } catch { Move-Item -LiteralPath $bak -Destination $old -Force; exit 1 }; \
-if ($env:TL_USE_TASK -eq '1') { Start-ScheduledTask -TaskName 'ThreadLodge' -ErrorAction SilentlyContinue } \
-else { Start-Process -FilePath $old -ArgumentList 'gui --guard --minimized' }";
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$log = $env:TL_LOG
+function Log($m) { try { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 's') + "] " + $m) -Encoding UTF8 } catch {} }
+$old = $env:TL_OLD
+$new = $env:TL_NEW
+$pidNum = [int]$env:TL_PID
+Log "start pid=$pidNum old=$old new=$new use_task=$($env:TL_USE_TASK)"
+try {
+    try { Wait-Process -Id $pidNum -Timeout 15 -ErrorAction SilentlyContinue } catch {}
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        $left = @(Get-CimInstance Win32_Process -Filter "Name='threadlodge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $old) })
+        if ($left.Count -eq 0) { break }
+        Log ("waiting for " + $left.Count + " process(es): " + (($left | ForEach-Object { $_.ProcessId }) -join ','))
+        Start-Sleep -Milliseconds 300
+    }
+    $left = @(Get-CimInstance Win32_Process -Filter "Name='threadlodge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $old) })
+    foreach ($p in $left) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Log ("force-stopped pid=" + $p.ProcessId) } catch {}
+    }
+    Start-Sleep -Milliseconds 350
 
+    $stageCopy = "$old.new"
+    $bak = "$old.$pidNum.bak"
+    if (Test-Path -LiteralPath $stageCopy) { Remove-Item -LiteralPath $stageCopy -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+    Copy-Item -LiteralPath $new -Destination $stageCopy -Force
+    $hNew = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash
+    $hCopy = (Get-FileHash -LiteralPath $stageCopy -Algorithm SHA256).Hash
+    if ($hNew -ne $hCopy) { throw "SHA mismatch after copy: $hNew vs $hCopy" }
+
+    $swapped = $false
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            Move-Item -LiteralPath $old -Destination $bak -Force
+            Move-Item -LiteralPath $stageCopy -Destination $old -Force
+            $swapped = $true
+            break
+        } catch {
+            Log ("swap retry $i failed: " + $_.Exception.Message)
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    if (-not $swapped) {
+        if ((Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $old)) {
+            Move-Item -LiteralPath $bak -Destination $old -Force -ErrorAction SilentlyContinue
+        }
+        throw "Failed to swap $old after 10 retries"
+    }
+    Log ("swapped sha=$hCopy")
+    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+
+    $started = $false
+    if ($env:TL_USE_TASK -eq '1') {
+        try {
+            Start-ScheduledTask -TaskName 'ThreadLodge' -ErrorAction Stop
+            $started = $true
+            Log "relaunched via ScheduledTask"
+        } catch {
+            Log ("Start-ScheduledTask failed: " + $_.Exception.Message)
+        }
+    }
+    if (-not $started) {
+        Start-Process -FilePath $old -ArgumentList @('gui','--guard','--minimized') | Out-Null
+        Log "relaunched via Start-Process"
+    }
+} catch {
+    Log ("ERROR: " + $_.Exception.Message)
+    exit 1
+}
+"#;
+
+    let script_path = updates_dir_raw.join("apply-update.ps1");
+    std::fs::write(&script_path, script)?;
+
+    // NOTE: Never combine DETACHED_PROCESS with CREATE_NO_WINDOW on Win32 (mutually exclusive).
     std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-        .env("TL_OLD", &current)
-        .env("TL_NEW", &staged)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(strip_verbatim_prefix(&script_path))
+        .env("TL_OLD", strip_verbatim_prefix(&current))
+        .env("TL_NEW", strip_verbatim_prefix(&staged))
         .env("TL_PID", &pid)
+        .env("TL_LOG", strip_verbatim_prefix(&log_path))
         .env("TL_USE_TASK", if use_task { "1" } else { "0" })
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()?;
     Ok(())
 }
@@ -363,5 +454,21 @@ mod tests {
         assert!(verify_sha256_for_asset(&sums, "threadlodge-0.6.0.exe", &h));
         assert!(!verify_sha256_for_asset(&sums, "other.exe", &h));
         assert!(!verify_sha256_for_asset(&sums, "threadlodge-0.6.0.exe", &"b".repeat(64)));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\berg\threadlodge.exe")),
+            r"C:\Users\berg\threadlodge.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\tl.exe")),
+            r"\\server\share\tl.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Apps\tl.exe")),
+            r"C:\Apps\tl.exe"
+        );
     }
 }

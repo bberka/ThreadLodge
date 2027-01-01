@@ -7593,7 +7593,11 @@ impl ThreadLodgeApp {
                             match crate::updater::apply_staged_update_and_relaunch(&staged) {
                                 Ok(()) => {
                                     self.extra.update_status = "Installing update & restarting...".into();
+                                    self.handover_to_tray = false;
                                     self.quitting = true;
+                                    if self.ui_child {
+                                        let _ = send_request(&IpcRequest::Quit);
+                                    }
                                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                                 Err(e) => {
